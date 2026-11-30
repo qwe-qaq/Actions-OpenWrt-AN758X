@@ -57,6 +57,14 @@ on:
         # ⚠ 选「预编译和源码编」= 一次预热两条缓存线（HOST_MODE 进 key 前缀，
         #   两条线互不通用）。代价：source 那条首次要 1.5~2.5 小时、
         #   多占 1~2 GB 配额。只在你确实会在两种模式间切换时才选它。
+      wifi_wed:
+        description: '与 Build PonWrt 一致：是否在 diy 阶段注入 AN7581 WiFi WED 补丁（不进缓存 key）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       release_backup:
         description: '同时存一份到 Release 备份（与主流程同一个 release）'
         required: false
@@ -87,6 +95,8 @@ env:
   REPO_URL: ${{ github.event.inputs.source == 'fork' && 'https://github.com/qwe-qaq/ponwrt' || 'https://github.com/pbs05/ponwrt' }}
   REPO_BRANCH: ${{ github.event.inputs.branch || 'master' }}
   DIY_P1_SH: diy-part1.sh
+  # 与 build-ponwrt.yml 同一开关；WED 只改源码树 target 侧，不进缓存 key
+  ADD_MT76_WED: ${{ github.event.inputs.wifi_wed || 'true' }}
   FORCE_REBUILD: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
   IGNORE_CACHE: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
   USE_CCACHE: false

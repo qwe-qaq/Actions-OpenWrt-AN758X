@@ -35,6 +35,8 @@ env:
   OPT_CRYPTO_ARM64CE: ${{ github.event.inputs.opt_arm64ce == '1' && '1' || '0' }}
   OPT_CRYPTO_CHACHA:  ${{ github.event.inputs.opt_chacha  == '1' && '1' || '0' }}
   OPT_CRYPTO_EIP93:   ${{ github.event.inputs.opt_eip93   == '1' && '1' || '0' }}
+  # WiFi WED 硬件加速补丁（AN7581 专属）；repository_dispatch 无 inputs 时回落 true
+  ADD_MT76_WED: ${{ github.event.inputs.wifi_wed || 'true' }}
   PRIVATE_REPO: ${{ github.event.inputs.private_repo || 'qwe-qaq/openwrt-fttr' }}
   PRIVATE_REPO_BRANCH: ${{ github.event.inputs.private_repo_branch || 'main' }}
   FTTR_LUCI_REPO: ${{ github.event.inputs.fttr_luci_repo || 'LazuliKao/luci-app-fttr' }}
@@ -110,6 +112,15 @@ on:
         options:
           - '0'
           - '1'
+
+      wifi_wed:
+        description: 'AN7581 WiFi WED 硬件加速补丁（mt76 + 内核 6.18/DTS；AN7583 自动跳过，仅 firmware 做编译体检）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
 
       scope:
         description: '构建范围 (toolchain-only 仅预热工具链缓存)'
@@ -1252,6 +1263,80 @@ jobs:
 
           # 再冻一次：target 阶段顺带编出的 host 包（python3 等）只有这时才有戳
           bash "$GITHUB_WORKSPACE/scripts/pwrt-cache.sh" freeze "$CACHE_ROOT" || true
+
+      # >>> WED-VERIFY-BEGIN >>>
+      # =========================================================
+      # WiFi WED 编译体检。位置：Compile the firmware 之后、打包 / 上传之前。
+      # 只在确定能判断的地方 fail，拿不准的只 warning，避免把好构建误判成红。
+      # 本仓 steps 是 6 空格缩进，故用 kit 的 verify-step-6sp.yml 版；
+      # 相对 kit 增加：SoC / scope / 编译成功三重门控，内核 .config 放宽查找。
+      # =========================================================
+      - name: Verify WiFi WED
+        if: >-
+          env.ADD_MT76_WED == 'true' && env.SOC == 'an7581' &&
+          env.BUILD_SCOPE != 'toolchain-only' && steps.compile.outputs.status == 'success'
+        run: |
+          set -u
+
+          # ---- 定位 openwrt 源码根（不假设 cwd）----
+          SRC=""
+          for c in "${BUILD_ROOT:-/nonexistent}/openwrt" "openwrt" "."; do
+            if [ -d "$c/target/linux" ]; then SRC="$c"; break; fi
+          done
+          if [ -z "$SRC" ]; then echo "::error::找不到 openwrt 源码根"; exit 1; fi
+          cd "$SRC"
+          echo "源码根: $(pwd)"
+
+          fail() { echo "::error::$1"; exit 1; }
+          warn() { echo "::warning::$1"; }
+
+          # ---- 1. 三个 mt76 包补丁在位（make 时会用到）----
+          if ! ls package/kernel/mt76/patches/12[0-2]-*.patch >/dev/null 2>&1; then
+            fail "mt76 WED 补丁不在 package/kernel/mt76/patches/ 里"
+          fi
+          echo "[1/6] mt76 补丁在位: $(ls package/kernel/mt76/patches/12[0-2]-*.patch | wc -l) 个"
+
+          # ---- 2. 内核配置里 WED provider 打开了（决定性）----
+          #     兼容 build_dir/target-*/linux-<board>/.config 与
+          #     build_dir/target-*/linux-<board>/linux-<kver>/.config 两种布局
+          KC=$(find build_dir/target-* -maxdepth 5 -name .config -path '*linux*' -print 2>/dev/null | head -1) || true
+          if [ -z "${KC:-}" ]; then fail "找不到内核 .config（编译没跑到内核阶段？）"; fi
+          grep -q '^CONFIG_NET_AIROHA_SOC_WED=y'      "$KC" || fail "内核未启用 CONFIG_NET_AIROHA_SOC_WED"
+          grep -q '^CONFIG_NET_MEDIATEK_WED_COMMON=y' "$KC" || fail "内核未启用 CONFIG_NET_MEDIATEK_WED_COMMON"
+          echo "[2/6] 内核配置: SOC_WED=y, WED_COMMON=y  ($KC)"
+
+          # ---- 3. mt76 Makefile 的 MODPARAMS 条件含 airoha_an7581（决定性）----
+          #     这一条才是 wed_enable 会不会自动生效的真正判据
+          if ! grep -q 'CONFIG_TARGET_airoha_an7581' package/kernel/mt76/Makefile; then
+            fail "mt76 Makefile 的 MODPARAMS 条件没加 CONFIG_TARGET_airoha_an7581，wed_enable 不会生效"
+          fi
+          echo "[3/6] Makefile MODPARAMS 条件已含 airoha_an7581"
+
+          # ---- 4. 编出来的 mt7915e.ko 带 WED 代码（决定性）----
+          KO=$(find build_dir -name mt7915e.ko 2>/dev/null | head -1) || true
+          if [ -z "${KO:-}" ]; then fail "找不到 mt7915e.ko（机型不带 MT7915/7916 WiFi？把 wifi_wed 选 false）"; fi
+          if ! strings "$KO" | grep -q 'mt7915_wed'; then
+            fail "mt7915e.ko 不含 mt7915_wed 符号（补丁没生效）"
+          fi
+          echo "[4/6] mt7915e.ko 含 mt7915_wed: $KO"
+
+          # ---- 5. .ko 里确实有 wed_enable 这个模块参数（软判据）----
+          if strings "$KO" | grep -q 'wed_enable'; then
+            echo "[5/6] .ko 内含 wed_enable 参数"
+          else
+            warn "mt7915e.ko 里没找到 wed_enable 字符串，MODPARAMS 可能导致 modprobe 失败，上机请先确认"
+          fi
+
+          # ---- 6. 开机自动加载的 modules.d（软判据）----
+          #     生成物在 kmod 的 ipkg 目录，不在 package/base-files 源码树
+          if grep -rq 'wed_enable' build_dir/target-*/linux-*/mt76-*/ipkg-*/kmod-mt7915e/etc/modules.d/ 2>/dev/null; then
+            echo "[6/6] ipkg 内 modules.d 已带 wed_enable"
+          else
+            warn "ipkg 里没找到 modules.d/mt7915e，开机不会自动带 wed_enable=Y；可用 modprobe mt7915e wed_enable=Y 手动验证"
+          fi
+
+          echo "✅ WiFi WED 体检通过：$KO"
+      # <<< WED-VERIFY-END <<<
 
       # 独立成步、条件写 failure()：只在 if 里写 `steps.x.outcome == 'failure'` 会被
       # 隐式加上 success()，编译一失败本步直接 skipped —— 日志、注解、Summary 全丢。
