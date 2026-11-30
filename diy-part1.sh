@@ -616,3 +616,92 @@ else
   echo "未启用任何第三方插件"
 fi
 echo "🎉 diy-part1.sh 执行完毕"
+
+# >>> WED-INJECT-BEGIN >>>
+# =============================================================================
+# Airoha AN7581 WiFi WED —— CI 侧注入段（B 方案 / 本仓适配版）
+#
+# 来源：wed-b-share 的 ci/diy-part1-wed.sh，整段内联进 diy-part1.sh 末尾。
+# 时机：workflow 在 `feeds install` 之后、加载 .config / defconfig 之前调用本脚本，
+#       此时 cwd 为 openwrt 源码根，正是 git apply 的窗口。
+# 依赖：patches/wifi-wed.diff（构建仓根，即 $GITHUB_WORKSPACE/patches/）
+# 开关：ADD_MT76_WED=true / false（workflow 顶层 env，未设置时默认 true）
+#
+# 本仓适配（相对原 kit 的改动）：
+#   1) AN7583 自动跳过 —— 补丁改的是 an7581 config-6.18 / dtsi / airoha 驱动，
+#      WED 对 AN7583 无意义，不跳过会往两种 SoC 的源码树都打进用不上的改动。
+#   2) Verify 步骤里放宽内核 .config 的查找路径（见 build-ponwrt.yml）。
+#
+# 幂等：补丁已在源码里（上游已合并 / 重复执行）时自动跳过，不报错。
+# 失配：git apply --check 不过时直接 error 退出，不静默跳过。
+# 本段用 WED-INJECT-BEGIN / END 包裹，方便整段删除或被安装器识别去重。
+# =============================================================================
+
+WED_ON="${ADD_MT76_WED:-true}"
+
+# 本仓同时编 AN7581 / AN7583；WED 是 AN7581 专属
+if [ "${SOC:-an7581}" != "an7581" ]; then
+  echo "ℹ️  WED 注入：当前 SoC=${SOC:-?} 非 AN7581，跳过（wifi_wed 仅对 AN7581 生效）"
+  WED_ON=false
+fi
+
+if [ "$WED_ON" = "true" ]; then
+
+  # ---- 1. 定位 openwrt 源码根（不假设 cwd）----
+  if [ -d package/kernel/mt76 ] && [ -d target/linux ]; then
+    WED_SRC="$PWD"
+  elif [ -n "${BUILD_ROOT:-}" ] && [ -d "${BUILD_ROOT}/openwrt" ]; then
+    WED_SRC="${BUILD_ROOT}/openwrt"
+  elif [ -d openwrt ]; then
+    WED_SRC="$PWD/openwrt"
+  else
+    echo "::error::WED 注入：找不到 openwrt 源码根。请在 clone 之后、且 cwd 为源码根时执行本段。"
+    exit 1
+  fi
+
+  # ---- 2. 定位补丁文件 ----
+  if [ -z "${WED_PATCH:-}" ]; then
+    for c in \
+      "${GITHUB_WORKSPACE:-/nonexistent}/patches/wifi-wed.diff" \
+      "$(dirname "$0")/patches/wifi-wed.diff" \
+      "$(dirname "$0")/../patches/wifi-wed.diff"
+    do
+      if [ -f "$c" ]; then WED_PATCH="$c"; break; fi
+    done
+  fi
+
+  if [ ! -f "${WED_PATCH:-}" ]; then
+    echo "::error::WED 注入：找不到 wifi-wed.diff。请把它放到 <构建仓根>/patches/wifi-wed.diff"
+    exit 1
+  fi
+
+  echo "========================================"
+  echo "WiFi WED 补丁注入"
+  echo "  补丁: $WED_PATCH"
+  echo "  源码: $WED_SRC"
+  echo "  版本: $(cd "$WED_SRC" 2>/dev/null && git rev-parse --short HEAD 2>/dev/null || echo '?')"
+  echo "========================================"
+
+  cd "$WED_SRC" || exit 1
+
+  # ---- 3. 三态判定：已存在 / 可应用 / 失配 ----
+  if git apply --reverse --check "$WED_PATCH" >/dev/null 2>&1; then
+    echo "ℹ️  WED 补丁已存在于源码（上游已合并或重复执行），跳过注入"
+  elif git apply --check "$WED_PATCH" >/dev/null 2>&1; then
+    git apply "$WED_PATCH" || exit 1
+    echo "✅ WED 补丁已注入，改动文件："
+    git status --short | sed 's/^/    /'
+    echo "----------------------------------------"
+    git apply --stat "$WED_PATCH" | tail -12
+  else
+    echo "::error::WED 补丁无法应用：上游 mt76 pin 或 airoha target 已变更（内核 6.18 / config-6.18 / an7581.dtsi）"
+    echo "----------------------------------------"
+    echo "失败明细（前 30 行）："
+    git apply --check -v "$WED_PATCH" 2>&1 | head -30
+    echo "----------------------------------------"
+    echo "::error::按新源码重新生成 patches/wifi-wed.diff，或把 wifi_wed 选 false 先出固件"
+    exit 1
+  fi
+
+fi
+# <<< WED-INJECT-END <<<
