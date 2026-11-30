@@ -3561,13 +3561,25 @@ index 0000000000..f23220f71e
 ++}
 diff --git a/target/linux/airoha/patches-6.18/991-net-airoha-ppe-direct-cpu-programming-for-AN7581.patch b/target/linux/airoha/patches-6.18/991-net-airoha-ppe-direct-cpu-programming-for-AN7581.patch
 new file mode 100644
-index 0000000000..4084c363c4
+index 0000000000..068df35ba7
 --- /dev/null
 +++ b/target/linux/airoha/patches-6.18/991-net-airoha-ppe-direct-cpu-programming-for-AN7581.patch
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,478 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: WED patch maintainer <wed@localhost>
++Date: Mon, 30 Nov 2026 00:00:00 +0800
++Subject: [PATCH] net: airoha: ppe: direct CPU programming for AN7581 (LazuliKao fttr-npu-ppe)
++
++Reworked against LazuliKao/ponwrt@feat/fttr-npu-ppe (c4b444f) on
++linux-6.18.60. The patch chain now carries 937 (drain all FTTR VLAN flow
++paths), 938 (expose PPE flow stats capability in debugfs) and a refreshed
++931 (PPE binding diagnostics). Hunk #7 keeps the 931 diagnostics block,
++hunk #8 keeps the 936 flow_indr_dev_unregister() call, and the debugfs
++entry sits next to 938's flow_stats_enabled line.
++
 +--- a/drivers/net/ethernet/airoha/airoha_eth.h
 ++++ b/drivers/net/ethernet/airoha/airoha_eth.h
-+@@ -729,6 +729,7 @@ struct airoha_ppe {
++@@ -739,6 +739,7 @@
 + 	dma_addr_t foe_stats_dma;
 + 
 + 	struct dentry *debugfs_dir;
@@ -3577,7 +3589,7 @@ index 0000000000..4084c363c4
 + struct airoha_eth_soc_data {
 +--- a/drivers/net/ethernet/airoha/airoha_ppe.c
 ++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-+@@ -39,12 +39,17 @@ static const struct rhashtable_params ai
++@@ -196,12 +196,17 @@
 + 	.automatic_shrinking = true,
 + };
 + 
@@ -3596,7 +3608,7 @@ index 0000000000..4084c363c4
 + 		return -EOPNOTSUPP;
 + 
 + 	return PPE_STATS_NUM_ENTRIES;
-+@@ -931,6 +936,9 @@ static int airoha_ppe_foe_commit_entry(s
++@@ -1100,6 +1105,9 @@
 + 	struct airoha_npu *npu;
 + 	int err = 0;
 + 
@@ -3606,7 +3618,7 @@ index 0000000000..4084c363c4
 + 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
 + 	wmb();
 + 
-+@@ -941,17 +949,12 @@ static int airoha_ppe_foe_commit_entry(s
++@@ -1110,17 +1118,12 @@
 + 	rcu_read_lock();
 + 
 + 	npu = rcu_dereference(eth->npu);
@@ -3625,8 +3637,8 @@ index 0000000000..4084c363c4
 ++
 + 	rcu_read_unlock();
 + 
-+ 	return err;
-+@@ -1629,6 +1632,248 @@ static int airoha_ppe_flush_sram_entries
++ 	ppe_diag(eth, "commit hash=%u wlan=%u ib1=%08x sram=%u ret=%d\n",
++@@ -1917,6 +1920,248 @@
 + 	return 0;
 + }
 + 
@@ -3875,7 +3887,7 @@ index 0000000000..4084c363c4
 + static struct airoha_npu *airoha_ppe_npu_get(struct airoha_eth *eth)
 + {
 + 	struct airoha_npu *npu = airoha_npu_get(eth->dev);
-+@@ -1666,10 +1911,20 @@ static int airoha_ppe_wait_for_npu_init(
++@@ -1954,10 +2199,20 @@
 + 
 + static int airoha_ppe_offload_setup(struct airoha_eth *eth)
 + {
@@ -3897,7 +3909,7 @@ index 0000000000..4084c363c4
 + 	if (IS_ERR(npu))
 + 		return PTR_ERR(npu);
 + 
-+@@ -1693,6 +1948,7 @@ static int airoha_ppe_offload_setup(stru
++@@ -1981,6 +2236,7 @@
 + 	airoha_ppe_hw_init(ppe);
 + 	airoha_ppe_foe_flow_stats_reset(ppe, npu);
 + 
@@ -3905,16 +3917,16 @@ index 0000000000..4084c363c4
 + 	rcu_assign_pointer(eth->npu, npu);
 + 	synchronize_rcu();
 + 
-+@@ -1719,7 +1975,7 @@ int airoha_ppe_setup_tc_block_cb(struct
++@@ -2007,7 +2263,7 @@
 + 
 + 	mutex_lock(&flow_offload_mutex);
 + 
-+-	if (!eth->npu)
-++	if (!eth->ppe->hw_initialized)
++-	if (!eth->npu) {
+++	if (!READ_ONCE(ppe->hw_initialized)) {
 + 		err = airoha_ppe_offload_setup(eth);
-+ 	if (!err)
-+ 		err = airoha_ppe_flow_offload_cmd(eth, type_data);
-+@@ -1954,16 +2210,27 @@ error_flow_table_destroy:
++ 		ppe_diag(eth, "init ret=%d\n", err);
++ 	}
++@@ -2327,19 +2583,30 @@
 + 
 + void airoha_ppe_deinit(struct airoha_eth *eth)
 + {
@@ -3922,10 +3934,13 @@ index 0000000000..4084c363c4
 + 	struct airoha_npu *npu;
 ++	bool was_initialized;
 + 
++ 	flow_indr_dev_unregister(airoha_ppe_indr_setup_cb, eth,
++ 				 airoha_ppe_indr_release);
++ 
 + 	mutex_lock(&flow_offload_mutex);
 + 
 ++	spin_lock_bh(&ppe_lock);
-++	was_initialized = ppe->hw_initialized;
+++	was_initialized = READ_ONCE(ppe->hw_initialized);
 ++	WRITE_ONCE(ppe->hw_initialized, false);
 ++	spin_unlock_bh(&ppe_lock);
 ++
@@ -3945,15 +3960,15 @@ index 0000000000..4084c363c4
 + 	mutex_unlock(&flow_offload_mutex);
 +--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 ++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
-+@@ -197,6 +197,8 @@ static int airoha_ppe_debugfs_config_sho
++@@ -197,6 +197,8 @@
 + 	 */
 + 	seq_printf(m, "npu_attached: %u\n",
 + 		   !!rcu_access_pointer(eth->npu));
 ++	seq_printf(m, "ppe_initialized: %u\n",
 ++		   READ_ONCE(ppe->hw_initialized));
++ 	seq_printf(m, "flow_stats_enabled: %u\n",
++ 		   IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS));
 + 	seq_printf(m, "gdm2_fwd_cfg: %08x\n",
-+ 		   airoha_fe_rr(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX)));
-+ 	seq_printf(m, "fe_wan_port: %08x\n",
 +--- a/drivers/net/ethernet/airoha/airoha_regs.h
 ++++ b/drivers/net/ethernet/airoha/airoha_regs.h
 +@@ -257,15 +257,21 @@

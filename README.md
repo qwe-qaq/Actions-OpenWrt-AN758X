@@ -193,9 +193,11 @@ openssl speed -evp chacha20-poly1305
 
 ## WiFi WED 硬件加速（可选补丁）
 
-`wifi_wed` 打的是**源码树补丁**，不是 LuCI 插件：WED（Wireless Ethernet Dispatch）把 MT7915/MT7916 的收发交给 AN7581 的 WDMA/PPE，`mt7915e` 以 `wed_enable=Y` 加载。`patches/wifi-wed.diff` 共改 8 处——3 个 mt76 补丁、2 个 airoha target 补丁（`990-01` / `990-02`）、`mt76/Makefile` 的 MODPARAMS 条件、`an7581/config-6.18` 的两个 `CONFIG_NET_*_WED`、以及 `an7581.dtsi` 的 `wed0/wed1` 节点；sha256 `128d5b8a87b2824eee8513f9378aced3a77d958281852071832652dd062aa26b`。
+`wifi_wed` 打的是**源码树补丁**，不是 LuCI 插件：WED（Wireless Ethernet Dispatch）把 MT7915/MT7916 的收发交给 AN7581 的 WDMA/PPE，`mt7915e` 以 `wed_enable=Y` 加载。`patches/wifi-wed.diff` 共改 9 处——3 个 mt76 补丁、3 个 airoha target 补丁（`990-01` / `990-02` / 按 LazuliKao 源码重写的 `991`）、`mt76/Makefile` 的 MODPARAMS 条件、`an7581/config-6.18` 的两个 `CONFIG_NET_*_WED`、以及 `an7581.dtsi` 的 `wed0/wed1` 节点；sha256 `033cfec794ccc4a1e3855fd3a821690a9301ecc6233e1795080945621c7dd61f`。
 
-> 原补丁包里的 `991-net-airoha-ppe-direct-cpu-programming-for-AN7581.patch` 与当前 ponwrt `linux-6.18.60` 的 `airoha_ppe.c` 失配（8 个 hunk 里第 7、8 个 FAILED），已整体移除；WED 核心的 `990-01` / `990-02` 全部 hunk 均成功应用，且不引用 991 定义的任何符号或宏。
+> `991-net-airoha-ppe-direct-cpu-programming-for-AN7581.patch` 已按 **`LazuliKao/ponwrt@feat/fttr-npu-ppe`（`c4b444f`）** 的 `linux-6.18.60` 补丁链重新生成。该链比上一版多了 `937`（drain all FTTR VLAN flow paths）、`938`（debugfs 暴露 `flow_stats_enabled`）并刷新了 `931`（PPE binding diagnostics）：937 让 `airoha_ppe.c` 净增 7 行、所有 hunk 行号后移，938 与 991 的 debugfs 插入点撞在同一位置，旧 991 在此链上 dry-run 的 debugfs hunk 只能靠 `fuzz 3` 硬贴。新 991 保留「AN7581 不走 NPU、由 CPU 直配 PPE」完整逻辑（上游 `099-07` 只把 SRAM entry 提交改成 CPU 直写，`airoha_ppe_offload_setup()` 仍强制要 NPU，991 不是重复实现），15 个 hunk / 478 行全部按新基准 `diff -u` 重出，干净基准 `patch --dry-run` 零 FAILED / 零 fuzz / 零 offset。详见 `991按LazuliKao源码重写说明与验证.md`。
+
+> **编译源码必须对应**：本版 991 只对上面这条补丁链有效。跑 workflow 时 `source` 选 **`fork`**、`branch` 用 `master` —— `source=fork` 在 `build-ponwrt.yml` 第 7 行指向 `https://github.com/qwe-qaq/ponwrt`，其 master 与 `LazuliKao/ponwrt@feat/fttr-npu-ppe`（`c4b444f`）**逐字节一致**（13345 个 tree 条目 / 11089 个 blob 全同）。**别选默认的 `pbs05/ponwrt`**：上游没有 937/938/931 这套 FTTR 补丁，991 会失配。另注意 run 46372214388 那次失败用的是更新前的 master（日志里 `Applying` 到 936 直接接 980，没有 937/938）；现在 `source=fork` 拉到的是更新后的源码，正好匹配本版 991。
 
 - **输入**：`build-ponwrt.yml` 与 `warm-cache.yml` 的 `wifi_wed`，`true`（默认）/ `false`。
 - **传递**：两个工作流顶层 `env.ADD_MT76_WED`，回退值 `true`；`repository_dispatch` 触发时 inputs 为空，就按这个回退值走。想默认关闭，把 input 的 `default` 和两个 env 的回退一起改成 `false`。
@@ -221,7 +223,7 @@ WED **不进缓存 key**（key 只含源站 / 分支 / SoC / host 模式 / 上�
 | NPU 不绑定 | `dmesg \| grep -i npu`、`/lib/firmware/airoha/` 里的文件名和大小 |
 | `Verify WiFi WED` 变红 | 看 6 项里哪条 fail；找不到 `mt7915e.ko` 多半是机型不带 MT7915/7916 WiFi，把 `wifi_wed` 选 `false` |
 | WED 补丁无法应用 | 上游 mt76 / `an7581/config-6.18` / `an7581.dtsi` 变了，按日志重新生成 `patches/wifi-wed.diff`；注入段不会静默跳过 |
-| 内核日志 `991-...` 的 `Hunk #7/#8 FAILED` | 991 与当前 `airoha_ppe.c` 不是同一代源码；用本仓修订版 `patches/wifi-wed.diff`（已移除 991），或按新源码重写 991 |
+| 内核日志 `991-...` 的 `Hunk FAILED` | 先确认 `source=fork`、`branch=master`（不要用 `pbs05/ponwrt`）；源码对了还失败说明上游又改了 `airoha_ppe.c`，按 `991按LazuliKao源码重写说明与验证.md` 的重建链重新生成，或把 `wifi_wed` 选 `false` |
 
 ## 已知限制
 
