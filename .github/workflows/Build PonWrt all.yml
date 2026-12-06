@@ -1,9 +1,8 @@
-name: Build PonWrt all (Airoha AN758x PON)
+name: Actions Build PonWrt ALL (Airoha AN758x PON)
 
 # 一次触发 -> prepare 生成机型矩阵 -> 每个机型一个 job，各读 configs/<profile>.config
-#   · profiles 留空        : 退化为原来的单机型行为（读 profile 输入）
+#   · profiles 留空 / all  : 展开 configs/ 下全部单机型 .config（默认所有，不含 SoC 通用配置）
 #   · profiles=a,b,c       : 只编这几台，逗号 / 空格 / 分号 / 换行分隔，自动去重
-#   · profiles=all         : 展开 configs/ 下全部单机型 .config（不含 SoC 通用配置）
 #   每个 job 独立 clone / feeds / defconfig / make，独立产出 artifact 与 Release tag；
 #   host/toolchain 缓存前缀不含机型，同 SoC 的所有 job 天然共用一份。
 
@@ -31,7 +30,6 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   REPO_BRANCH: ${{ github.event.inputs.branch || 'master' }}
   SOC: ${{ github.event.inputs.soc || 'an7581' }}
-  PROFILE: ${{ github.event.inputs.profile || 'fiberhome_hg5585f-ct' }}
   BUILD_SCOPE: ${{ github.event.inputs.scope || 'firmware' }}
   IGNORE_CACHE: ${{ github.event.inputs.ignore_cache || 'false' }}
   FW_BUILD_TIME: ''                 # 留空 = 自动取构建时时间（Asia/Shanghai）
@@ -71,30 +69,10 @@ on:
         options:
           - an7581
           - an7583
-      profile:
-        description: '单机型 profile（profiles 非空时本项被忽略；all=单次多镜像）'
-        required: true
-        default: 'fiberhome_an4475-g2'
-        type: choice
-        options:
-          - fiberhome_hg5585f-cu
-          - fiberhome_hg5585f-ct
-          - fiberhome_hg5382a
-          - fiberhome_an4475-g2
-          - gemtek_xg2010g
-          - nokia_xg-040g-md-ubi
-          - nokia_xg-040g-tf-ubi
-          - unionman_ung00a
-          - znxt_zn504xg-d
-          - znxt_zn515xg-d
-          - h3c_hm2004-du
-          - nokia_xg-040g-mf
-          - nokia_xg-040g-mf-ubi
-          - all
       profiles:
-        description: '批量机型，逗号/空格分隔；留空=用上面 profile 单机型；all=展开 configs/ 下全部单机型'
+        description: '批量机型，逗号/空格分隔；留空或 all = 展开 configs/ 下全部单机型（默认所有）'
         required: false
-        default: ''
+        default: 'all'
         type: string
       max_parallel:
         description: '机型矩阵最大并发数（免费账户建议 3，留空=3）'
@@ -225,7 +203,6 @@ jobs:
         id: gen
         env:
           RAW: ${{ github.event.inputs.profiles }}
-          ONE: ${{ github.event.inputs.profile || 'fiberhome_hg5585f-ct' }}
           SOURCE_SEL: ${{ github.event.inputs.source || 'pbs05/ponwrt' }}
           MAXP: ${{ github.event.inputs.max_parallel || '3' }}
         run: |
@@ -237,7 +214,8 @@ jobs:
           esac
           # 逗号 / 分号 / 换行 / 空白都当分隔符
           raw=$(printf '%s' "${RAW:-}" | tr ',;\n' '   ')
-          if [ -z "${raw// /}" ]; then raw="$ONE"; fi
+          # 删掉了单机型输入：留空（含 repository_dispatch）与填 all 等价，都是全量展开
+          if [ -z "${raw// /}" ]; then raw=all; fi
           read -ra P <<< "$raw"
 
           declare -A seen=() seen_soc=()
@@ -313,7 +291,7 @@ jobs:
     env:
       HAS_APP_CREDS: ${{ secrets.PRIVATE_SOURCE_APP_ID != '' && secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY != '' }}
       HAS_PAT: ${{ secrets.PRIVATE_REPO_TOKEN != '' || secrets.FTTR_TOKEN != '' }}
-      # 覆盖 workflow 级默认值：每个 job 只读自己那一份 configs/<profile>.config
+      # 每个 job 只读自己那一份 configs/<profile>.config（机型来自 prepare 矩阵）
       PROFILE: ${{ matrix.profile }}
       SOC: ${{ matrix.soc }}
 
@@ -349,7 +327,8 @@ jobs:
           # DEVICE_NAME 同时决定 artifact 名 / Release tag / 旧 tag 清理三处；
           # 末尾带 host 模式，source 与 prebuilt 并行时产物不互相覆盖。
           echo "DEVICE_NAME=ponwrt-${SOC}-${PROFILE}-${HOST_MODE}" >> "$GITHUB_ENV"
-          # profile=all 用 SoC 通用配置
+          # 兼容分支：prepare 已把 all 展开成具体机型，正常批量不会走到这里
+          # （保留是为了直接复用旧 dispatch 参数时不至于没有 CONFIG_FILE）
           if [ "$PROFILE" = "all" ]; then
             echo "CONFIG_FILE=configs/${SOC}.config" >> "$GITHUB_ENV"
           else
@@ -528,8 +507,7 @@ jobs:
 
       - name: Probe FTTR repos visibility
         id: probe
-        # 矩阵下 env.PROFILE 就是本 job 的机型；去掉对 inputs.profile 的兜底判断，
-        # 否则手动填了 h3c 单机型输入时，批量里的每一台都会去做一次无谓的可见性探测
+        # 矩阵下 env.PROFILE 就是本 job 的机型，只让 h3c 那一台做可见性探测
         if: ${{ env.PRIVATE_REPO != 'none' && env.PROFILE == 'h3c_hm2004-du' }}
         run: |
           NEED=false
@@ -775,6 +753,7 @@ jobs:
           cd "$BUILD_ROOT/openwrt"
 
           if [ "${PROFILE}" = "all" ]; then
+            # 兼容分支：批量模式下 prepare 已展开 all，这里不会命中
             echo "全机型编译，不做裁剪"
           else
             # 清掉所有设备选中项（含 is not set 行），再单独打开目标机型
