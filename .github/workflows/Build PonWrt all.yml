@@ -3,8 +3,9 @@ name: Actions Build PonWrt ALL (Airoha AN758x PON)
 # 一次触发 -> prepare 生成机型矩阵 -> 每个机型一个 job，各读 configs/<profile>.config
 #   · profiles 留空 / all  : 展开 configs/ 下全部单机型 .config（默认所有，不含 SoC 通用配置）
 #   · profiles=a,b,c       : 只编这几台，逗号 / 空格 / 分号 / 换行分隔，自动去重
-#   每个 job 独立 clone / feeds / defconfig / make，独立产出 artifact 与 Release tag；
+#   每个 job 独立 clone / feeds / defconfig / make，独立产出固件 artifact；
 #   host/toolchain 缓存前缀不含机型，同 SoC 的所有 job 天然共用一份。
+#   发布统一由下游 publish job 聚合到【一个】Release（固定 tag: ponwrt-batch-<分支>）。
 
 env:
   BUILD_ROOT: /workdir
@@ -1614,81 +1615,8 @@ jobs:
           name: OpenWrt_firmware_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      - name: Generate release tag
-        id: tag
-        if: env.UPLOAD_RELEASE == 'true' && steps.compile.outputs.status == 'success'
-        run: |
-          # 没产出固件就别发空 Release
-          if [ -z "$FIRMWARE" ] || [ -z "$(ls -A "$FIRMWARE" 2>/dev/null)" ]; then
-            echo "::warning::固件目录为空，跳过 Release"
-            exit 0
-          fi
-
-          # 固定 tag = 机型 + 分支；重编时更新同一个 Release，不新建版本
-          RELEASE_TAG=$(echo "${DEVICE_NAME}-${REPO_BRANCH}" | sed 's/[^a-zA-Z0-9._-]/-/g')
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-
-          touch release.txt
-          # 说明里的时间由文件名反推，两处永远同一秒
-          if [ -n "${FW_TS:-}" ]; then
-            BUILD_TIME=$(printf '%s' "$FW_TS" | sed -E \
-              's/^([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{2})([0-9]{2})([0-9]{2})\(Shanghai\)$/\1 \2:\3:\4 (Shanghai)/')
-          else
-            BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S') (Shanghai)"
-          fi
-          {
-            echo "## PonWrt 自动编译固件"
-            echo ""
-            echo "### 编译信息"
-            echo "| 项目 | 详情 |"
-            echo "|------|------|"
-            echo "| 机型 | \`${PROFILE}\` |"
-            echo "| SoC | \`${SOC}\` |"
-            echo "| 作者 | \`${FW_AUTHOR}\` |"
-            echo "| 源码 | ${REPO_URL} |"
-            echo "| 分支 | \`${REPO_BRANCH}\` |"
-            echo "| 提交 | \`$(cd "$BUILD_ROOT"/openwrt && git rev-parse --short HEAD)\` |"
-            echo "| 编译时间 | ${BUILD_TIME} |"
-            echo "| 加密加速 | ARM64CE=${OPT_CRYPTO_ARM64CE} / ChaCha=${OPT_CRYPTO_CHACHA} / EIP93=${OPT_CRYPTO_EIP93} |"
-            echo ""
-            echo "### 固件文件校验"
-            echo '```'
-            (cd "$FIRMWARE" && sha256sum * 2>/dev/null | grep -vE "sha256sums|packages")
-            echo '```'
-            echo ""
-            echo "---"
-            if [ -n "${FW_TS:-}" ]; then
-              echo "> 本 Release 为滚动发布页；追加了文件名时间戳，历史产物**不删除**，按时间戳区分新旧。"
-              echo "> 固件文件名尾部的 \`${FW_TS}\` 是本次编译时间，取时间戳最大的那份刷机即可。"
-            else
-              echo "> 本 Release 为滚动发布页，仅保留最新一次编译产物。"
-            fi
-            echo "> 安装前请用 AN758x-Stock2UBI 备份原厂 flash，刷机后恢复 PON/校准数据。"
-          } >> release.txt
-          echo "status=success" >> "$GITHUB_OUTPUT"
-
-      - name: Upload firmware to release
-        uses: softprops/action-gh-release@v2
-        if: steps.tag.outputs.status == 'success'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.tag.outputs.release_tag }}
-          body_path: release.txt
-          make_latest: true
-          # 不同机型产物后缀不同，缺哪种都别让这一步失败
-          fail_on_unmatched_files: false
-          files: |
-            ${{ env.FIRMWARE }}/*.bin
-            ${{ env.FIRMWARE }}/*.ubi
-            ${{ env.FIRMWARE }}/*.img
-            ${{ env.FIRMWARE }}/*.img.gz
-            ${{ env.FIRMWARE }}/*.itb
-            ${{ env.FIRMWARE }}/*.fit
-            ${{ env.FIRMWARE }}/*.trx
-            ${{ env.FIRMWARE }}/*.tar.gz
-            ${{ env.FIRMWARE }}/*.manifest
-            ${{ env.FIRMWARE }}/*.json
+      # 发布统一交给下游 publish job：所有机型进【一个】Release，
+      # 这里只负责把本机型固件传成 artifact，不再各自建 tag。
 
       - name: Delete workflow runs
         # 全局删 run，13 个 job 一起跑只会互相撞 API 限流，交给第一个 job
@@ -1698,18 +1626,6 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           retain_days: 7
           keep_minimum_runs: 10
-
-      - name: Remove old releases
-        uses: dev-drprasad/delete-older-releases@v0.3.4
-        # 必须 success()：失败时删 tag 会让已发布的下载链接全部 404
-        # tag 是「机型+分支」固定滚动页，每台只有 1 个 Release；收敛到 first 只为压低并发 API 调用
-        if: env.UPLOAD_RELEASE == 'true' && success() && matrix.first == 'true'
-        with:
-          keep_latest: 10
-          delete_tags: true
-          delete_tag_pattern: '^${{ env.DEVICE_NAME }}-'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # 缓存轮换：前缀含 SoC，一个 build job 的 key 只代表一个 SoC，
   # 所以按 prepare 输出的去重 SoC 列表各跑一次；不传 KEY，让脚本自己保留最新一代。
@@ -1746,9 +1662,14 @@ jobs:
           echo "轮换前缀: $PREFIX"
           bash "$S" rollover
 
-  # 汇总：把本轮所有机型的固件收成一个总包，一次下载拿全
-  collect:
-    name: Collect all firmwares
+  # 单一 Release 发布：聚合本轮所有机型固件到一个 Release
+  #   · build job 不再各自建 tag，只传 OpenWrt_firmware_<device>_<date> artifact
+  #   · 同名文件（profiles.json / sha256sums）必须处理，否则 13 个机型互相覆盖：
+  #       ① 每个机型整目录打成一个 zip，包内文件名原样保留（owut/ASU 可用）
+  #       ② 平铺主固件（文件名自带机型，天然不冲突），通用名文件加机型前缀
+  #   · 固定 tag = ponwrt-batch-<分支>，重编更新同一个滚动页
+  publish:
+    name: Publish one release
     needs: [prepare, build]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -1757,9 +1678,11 @@ jobs:
         uses: actions/download-artifact@v5
         continue-on-error: true
         with:
-          pattern: OpenWrt_firmware_*
+          # 只匹配机型包；OpenWrt_firmware_ALL_* 是本 job 自己上传的总包，别套娃
+          pattern: OpenWrt_firmware_ponwrt-*
           path: all-firmwares
           merge-multiple: false   # 各机型 profiles.json / sha256sums 同名，合并会互相覆盖
+
       - name: Check downloaded artifacts
         id: chk
         run: |
@@ -1770,6 +1693,8 @@ jobs:
             echo "has=false" >> "$GITHUB_OUTPUT"
             echo "::warning::本轮没有固件 artifact（可能全部失败或 UPLOAD_FIRMWARE=false）"
           fi
+
+      # 总 artifact：一次下载拿全，仍按机型分目录
       - name: Upload merged artifact
         if: steps.chk.outputs.has == 'true'
         uses: actions/upload-artifact@v5
@@ -1777,3 +1702,103 @@ jobs:
           name: OpenWrt_firmware_ALL_${{ github.run_id }}
           path: all-firmwares
           retention-days: 14
+
+      - name: Flatten assets & write release notes
+        id: prep
+        if: steps.chk.outputs.has == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, hashlib, os, re, shutil, zipfile
+
+          os.makedirs('release-assets', exist_ok=True)
+          rows = []
+          for d in sorted(glob.glob('all-firmwares/OpenWrt_firmware_ponwrt-*')):
+              if not os.path.isdir(d):
+                  continue
+              art = os.path.basename(d)
+              dev = art[len('OpenWrt_firmware_'):]
+              dev = re.sub(r'_\d{10,14}$', '', dev)     # 去掉尾部 FILE_DATE
+
+              # ① 整机目录 -> zip，包内相对路径不变，解压即用
+              zname = 'OpenWrt_firmware_%s.zip' % dev
+              zp = os.path.join('release-assets', zname)
+              with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
+                  for root, _, files in os.walk(d):
+                      for f in sorted(files):
+                          p = os.path.join(root, f)
+                          z.write(p, os.path.relpath(p, d))
+
+              # ② 平铺：主固件原名（含机型，不冲突）；通用名文件加机型前缀
+              for f in sorted(glob.glob(os.path.join(d, '*'))):
+                  if not os.path.isfile(f):
+                      continue
+                  b = os.path.basename(f)
+                  out = '%s-%s' % (dev, b) if b in ('profiles.json', 'sha256sums') else b
+                  if os.path.exists(os.path.join('release-assets', out)):
+                      out = '%s-%s' % (dev, out)
+                  shutil.copy2(f, os.path.join('release-assets', out))
+
+              rows.append((dev, zname, hashlib.sha256(open(zp, 'rb').read()).hexdigest()))
+
+          branch = os.environ.get('REPO_BRANCH') or 'master'
+          tag = 'ponwrt-batch-' + re.sub(r'[^A-Za-z0-9._-]', '-', branch)
+          now = os.popen("TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S'").read().strip()
+          n = len(rows)
+
+          lines = [
+              '## PonWrt 批量编译固件（单一 Release）',
+              '',
+              '| 项 | 值 |',
+              '| --- | --- |',
+              '| 机型数 | %d |' % n,
+              '| 源码 | %s |' % (os.environ.get('REPO_URL') or ''),
+              '| 分支 | `%s` |' % branch,
+              '| 作者 | `%s` |' % (os.environ.get('FW_AUTHOR') or 'qwe'),
+              '| 触发 | [run #%s](%s/%s/actions/runs/%s) |' % (
+                  os.environ.get('GITHUB_RUN_ID'), os.environ.get('GITHUB_SERVER_URL'),
+                  os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_RUN_ID')),
+              '| 生成时间 | %s (Shanghai) |' % now,
+              '',
+              '### 资产说明',
+              '',
+              '- `OpenWrt_firmware_<机型>.zip`：该机型**完整固件目录**（含 `profiles.json` / `sha256sums`），解压即用',
+              '- 平铺的 `.itb` / `.bin` / `.ubi` / `.manifest` 等：主固件，文件名自带机型，可直接下载',
+              '- `<机型>-profiles.json` / `<机型>-sha256sums`：为避免多机型同名覆盖加了前缀；**下载后去掉前缀**，与对应固件放同一目录即可（owut/ASU 需要）',
+              '',
+              '### 机型整机包校验和',
+              '',
+              '| 机型 | ZIP | SHA256 |',
+              '| --- | --- | --- |',
+          ]
+          lines += ['| `%s` | `%s` | `%s` |' % r for r in rows]
+          lines += [
+              '',
+              '---',
+              '> 固定 tag `ponwrt-batch-%s` 为滚动发布页；`FW_TS_NAME=true` 时固件名带时间戳，历史资产不删除，按时间戳取最新。' % branch,
+              '> 安装前请用 AN758x-Stock2UBI 备份原厂 flash，刷机后恢复 PON/校准数据。',
+          ]
+          with open('release.txt', 'w', encoding='utf-8') as fp:
+              fp.write('\n'.join(lines) + '\n')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as fp:
+              fp.write('release_tag=%s\n' % tag)
+              fp.write('count=%d\n' % n)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fp:
+              fp.write('### 单一 Release\n\n- tag: `%s`\n- 机型数: %d\n' % (tag, n))
+          print('已生成 %d 份整机 zip，tag=%s，资产共 %d 个' % (
+              n, tag, len(os.listdir('release-assets'))))
+          PY
+
+      - name: Upload firmware to ONE release
+        if: env.UPLOAD_RELEASE == 'true' && steps.chk.outputs.has == 'true' && steps.prep.outputs.count != '0'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.prep.outputs.release_tag }}
+          name: PonWrt 批量固件 ${{ github.run_id }}
+          body_path: release.txt
+          make_latest: true
+          fail_on_unmatched_files: false
+          files: release-assets/*
