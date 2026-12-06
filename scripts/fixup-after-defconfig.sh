@@ -1,33 +1,49 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# fixup-after-defconfig.sh —— defconfig 之后、设备包校验之前调用
+# fixup-after-defconfig.sh  v2（诊断型，替代 v1 的「硬写 .config」）
 #
-# 背景：run 47664274665 里 8 个机型的 configs/*.config 明明写了
-#   CONFIG_PACKAGE_fitblk=y，make defconfig 仍把该符号静默剔除，
-#   校验报「DEVICE_PACKAGES 有包没被选中」，apk world 随之挂掉。
-#   OpenWrt 的 Kconfig 对「依赖缺失 / 行内注释」的包会直接丢弃用户值。
+# v1 的问题：配置符号 0 条时，往 .config 追加 CONFIG_PACKAGE_xxx=y
+#   只能骗过 Validate configuration 的 grep -qx，make 编不出 .apk，
+#   apk world 依旧失败。截图里「元数据记录 1 条 / 配置符号 0 条」就是这种情形。
 #
-# 做法：直接补写 .config，不再跑 defconfig（重跑会再删一次）。
-# 只补缺失项；已是 =y / =m 的不动。补完即可通过 Validate configuration
-# 的 grep -qx 校验，make 也会把包编出来生成 .apk。
-set -euo pipefail
+# v2 的规则：
+#   符号已注册(>=1) 且被 defconfig 写成 not set → 补 =y（合法）
+#   符号未注册(0)                              → 直接报错，提示先清 tmp 重建元数据
+#
+# 用法：在 Validate configuration 里，bash scripts/defconfig.sh 之后调用
+#   bash scripts/fixup-after-defconfig.sh "$PWD"
+set -uo pipefail
 cd "${1:-$PWD}"
 
-# 按机型 DEVICE_PACKAGES 实际需要增删；当前 AN758x 全系就是这两个
 PKGS="fitblk kmod-regulator-userspace-consumer"
+FATAL=0
 
 for p in $PKGS; do
-  if grep -qx "CONFIG_PACKAGE_${p}=y" .config || \
-     grep -qx "CONFIG_PACKAGE_${p}=m" .config; then
-    echo "✅ CONFIG_PACKAGE_${p} 已在 .config"
+  NSYM=$(grep -c "^config PACKAGE_${p}$" tmp/.config-package.in 2>/dev/null || echo 0)
+  VAL=$(grep -E "^CONFIG_PACKAGE_${p}=" .config 2>/dev/null | head -1)
+
+  if [ -n "$VAL" ]; then
+    echo "✅ ${p}: ${VAL}"
     continue
   fi
+
+  if [ "$NSYM" -eq 0 ]; then
+    echo "::error::${p} 在 tmp/.config-package.in 里没有配置符号（元数据未生成/陈旧）"
+    echo "   .packageinfo 记录: $(grep -c "^Package: ${p}$" tmp/.packageinfo 2>/dev/null || echo 0) 条"
+    echo "   修法: defconfig 之前删 tmp/.packageinfo tmp/.config-package.in tmp/.targetinfo 再重跑"
+    echo "   此时往 .config 补 =y 无效：defconfig 会把它丢成 '# ... is not set'"
+    FATAL=1
+    continue
+  fi
+
   printf 'CONFIG_PACKAGE_%s=y\n' "$p" >> .config
-  echo "⚠ defconfig 剔除了 ${p}，已兜底补写 CONFIG_PACKAGE_${p}=y"
+  echo "⚠ ${p}: 符号存在但被 defconfig 置为 not set，已补写 =y"
 done
 
-# 顺手确认 .config 里没有带行内注释的残留（会让 grep -qx 失效）
+# 带行内注释的必需包行会让 grep -qx 失效，顺手拦一下
 if grep -nE '^CONFIG_PACKAGE_(fitblk|kmod-regulator-userspace-consumer)=[ym][[:space:]]+#' .config; then
   echo "::error::.config 里存在带行内注释的必需包行，请清理"
-  exit 1
+  FATAL=1
 fi
+
+exit "$FATAL"
