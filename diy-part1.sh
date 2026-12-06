@@ -18,6 +18,7 @@ mkdir -p "$PKG_DIR"
 #   故只拷 luci 前端，本体一律用 feeds 的。
 # 温度不走插件：autocore 的 /sbin/tempinfo 提供（见 files/sbin/tempinfo）
 # ---------------------------------------------------------
+ADD_AIROHA_NPU=true # luci-app-airoha-npu：Airoha SoC 状态页（NPU/CPU/Frame Engine/PPE）
 ADD_FLUENT=false        # luci-theme-fluent：Fluent 2 风格主题
 ADD_FLUENT_LITE=false  # luci-theme-fluent-lite：轻量版（与 fluent 互斥，二选一）
 ADD_FLUENT_DASH=false  # luci-mod-fluentdashboard：可选状态概览卡片
@@ -223,6 +224,39 @@ if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && \
 
   echo "✅ 已拷贝: luci-app-fttr (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-fttr/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
   rm -rf "$FTTR_TMP"
+fi
+
+# --- Airoha SoC 状态页（NPU 卸载 / CPU 频率 / Frame Engine / PPE 流表）---
+# 目录名决定包名（luci.mk: PKG_NAME ?= $(notdir ${CURDIR})），必须是
+# luci-app-airoha-npu，否则 config 里的 CONFIG_PACKAGE_ 符号对不上。
+# 源 Enceka/luci-app-airoha-npu v1.4.0（独立维护，自带 zh_Hans / es 翻译，
+# po 主名已是 airoha-npu.po；根目录直接是包结构，无「根目录+同名子目录」坏结构）。
+if [ "$ADD_AIROHA_NPU" = "true" ]; then
+ if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" main; then
+ echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
+ exit 1
+ fi
+ if [ ! -f "$PKG_DIR/luci-app-airoha-npu/Makefile" ]; then
+ echo "::error::$PKG_DIR/luci-app-airoha-npu/Makefile 不存在，包无法被索引"
+ exit 1
+ fi
+ echo " 版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-airoha-npu/Makefile" 2>/dev/null)"
+
+ # luci.mk 按 LUCI_BASENAME(=airoha-npu) 找 lmo，主名必须是 airoha-npu.po。
+ # v1.4.0 已自带正确名字；这里只兼容上游旧版，并做存在性校验。
+ PODIR="$PKG_DIR/luci-app-airoha-npu/po"
+ for lang in zh_Hans es; do
+   [ -d "$PODIR/$lang" ] || continue
+   if [ -f "$PODIR/$lang/luci-app-airoha-npu.po" ] && \
+      [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     mv "$PODIR/$lang/luci-app-airoha-npu.po" "$PODIR/$lang/airoha-npu.po"
+     echo "✅ po 改名($lang): luci-app-airoha-npu.po -> airoha-npu.po"
+   fi
+   if [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     echo "::warning::$lang 缺 airoha-npu.po，该语言翻译不会生效"
+   fi
+ done
+ echo " po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
 fi
 
 # --- passwall ---
