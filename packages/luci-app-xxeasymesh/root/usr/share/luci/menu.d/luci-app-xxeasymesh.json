@@ -1,0 +1,10 @@
+{
+  "admin/services/xxeasymesh": {
+    "title": "XxEasyMesh",
+    "order": 45,
+    "action": {
+      "type": "view",
+      "path": "xxeasymesh/overview"
+    }
+  }
+}

@@ -56,6 +56,7 @@
 | 开关 | 包 | 备注 |
 |---|---|---|
 | `ADD_AIROHA_NPU` | `luci-app-airoha-npu` | NPU 卸载 / CPU 频率 / Frame Engine / PPE 流表 |
+| `ADD_XXEASYMESH` | `xxeasymesh` + `luci-app-xxeasymesh` | 预编译 aarch64 二进制，rootfs +7.4 MiB；不走 clone，包在本仓库 `packages/` |
 | `ADD_LUCI_APP` | `luci-app-natmode`、`luci-app-pon-status`、`luci-app-igmpproxy` | NAT 类型三选一、PON 光模块卡片、IGMP Proxy 组播代理 Web 界面 |
 | `ADD_FLUENT` | `luci-theme-fluent` | 与 `argon` / `bootstrap` 可共存 |
 | `ADD_PASSWALL` | `luci-app-passwall` + `xray-core` / `sing-box` | 新版 passwall 把内核做成按需安装，config 里另开了两个 feeds 现成的 |
@@ -77,6 +78,22 @@
 （`mosdns` / `smartdns` / `xray-core` / `sing-box` / `tailscale`）feeds 里已有同名包，
 第三方源再拉一份会让索引里出现两个同名 `Package`，`package-metadata` 按扫描顺序挑一个、
 行为不可预期。所以脚本只拷 luci 前端，本体一律用 feeds 的。
+
+**XxEasyMesh（`ADD_XXEASYMESH`）不走 clone。** 上游只发 `xxeasymesh-<ver>-aarch64.tar.gz`，
+没有源码仓，所以解包后的内容直接提交在本仓库：
+
+| 位置 | 内容 |
+|---|---|
+| `packages/xxeasymesh/src/xxeasymeshd` | Go 静态二进制，7.4 MiB，sha256 = `PKG_HASH` |
+| `packages/xxeasymesh/src/xxeasymesh.{init,config}` | procd 启动脚本 / 默认 UCI（`enabled=1`，Web 监听 `0.0.0.0:7890`） |
+| `packages/xxeasymesh/src/xxeasymesh-join-ap.sh` | LuCI 里「转 AP 代理」调的 helper |
+| `packages/xxeasymesh/src/vendors/*.json` | EasyMesh 厂商参数（MTK turnkey / H3C HL202） |
+| `packages/luci-app-xxeasymesh/` | LuCI 视图 + `rpcd/xxeasymesh` + 菜单 / ACL |
+
+`diy-part1.sh` 只做 `cp -a` 到 `package/custom/`；`Makefile` 的 `Build/Prepare` 会核对
+`xxeasymeshd` 的 sha256、并在非 aarch64 架构上直接失败（预编译产物编不出别的架构）。
+升级流程：解新 tar.gz 覆盖 `src/` → 改 `PKG_VERSION` 与 `PKG_HASH` → 重新跑一次构建，
+不用改 workflow。装完之后：服务 → XxEasyMesh 看状态/日志，或直接 `http://<lan-ip>:7890/`。
 
 `ADD_FTTR` 及其子开关只在 `h3c_hm2004-du` 下生效，其余机型自动跳过。
 

@@ -1,0 +1,77 @@
+#!/bin/sh
+
+. /usr/share/libubox/jshn.sh
+
+get_port() {
+	uci -q get xxeasymesh.main.web_port || echo "7890"
+}
+
+case "$1" in
+list)
+	echo '{ "status": {}, "logs": {}, "ticket": {}, "rollback": {}, "restart": {}, "join_agent": { "uplink": "str", "controller_url": "str", "mgmt_ip": "str", "gateway": "str" } }'
+	;;
+call)
+	PORT="$(get_port)"
+	case "$2" in
+	status)
+		PID="$(pidof xxeasymeshd | awk '{print $1}')"
+		RUNNING=0
+		RSS_KB=0
+		HEALTH="{}"
+		if [ -n "$PID" ] && [ -r "/proc/$PID/status" ]; then
+			RUNNING=1
+			RSS_KB="$(awk '/^VmRSS:/ {print $2}' "/proc/$PID/status" 2>/dev/null || echo 0)"
+			HEALTH="$(wget -qO- -T 2 "http://127.0.0.1:${PORT}/api/xxeasymesh/v1/health" 2>/dev/null || echo '{}')"
+		fi
+		[ -z "$HEALTH" ] && HEALTH="{}"
+		printf '{"running":%d,"pid":%d,"rss_kb":%d,"port":%s,"health":%s}\n' \
+			"$RUNNING" "${PID:-0}" "${RSS_KB:-0}" "$PORT" "$HEALTH"
+		;;
+	ticket)
+		RESP="$(wget -qO- -T 2 --post-data='' "http://127.0.0.1:${PORT}/api/xxeasymesh/v1/auth/ticket" 2>/dev/null || echo '{}')"
+		[ -z "$RESP" ] && RESP="{}"
+		echo "$RESP"
+		;;
+	logs)
+		LINES="$(logread -e xxeasymeshd 2>/dev/null | tail -n 30)"
+		json_init
+		json_add_string "logs" "$LINES"
+		json_dump
+		;;
+	rollback)
+		RESP="$(wget -qO- -T 3 --post-data='' "http://127.0.0.1:${PORT}/api/xxeasymesh/v1/system/rollback" 2>/dev/null || echo '{"error":"daemon unreachable"}')"
+		echo "$RESP"
+		;;
+	restart)
+		/etc/init.d/xxeasymesh restart >/dev/null 2>&1
+		echo '{"status":"restarted"}'
+		;;
+	join_agent)
+		read -r INPUT
+		json_load "$INPUT"
+		json_get_var UPLINK uplink "lan1"
+		json_get_var CTRL_URL controller_url ""
+		json_get_var MGMT_IP mgmt_ip ""
+		json_get_var GATEWAY gateway ""
+		if [ ! -x /usr/libexec/xxeasymesh-join-ap.sh ]; then
+			echo '{"error":"/usr/libexec/xxeasymesh-join-ap.sh not installed"}'
+			exit 0
+		fi
+		# Run asynchronously after returning JSON so reloading network does not drop HTTP response!
+		(
+			sleep 1
+			set -- --uplink "$UPLINK"
+			[ -n "$CTRL_URL" ] && set -- "$@" --controller-url "$CTRL_URL"
+			[ -n "$MGMT_IP" ] && set -- "$@" --mgmt-ip "$MGMT_IP"
+			[ -n "$GATEWAY" ] && set -- "$@" --gateway "$GATEWAY"
+			sh /usr/libexec/xxeasymesh-join-ap.sh "$@" >/tmp/xxeasymesh-join-ap.log 2>&1
+		) </dev/null >/dev/null 2>&1 &
+		json_init
+		json_add_string "status" "scheduled"
+		json_add_string "uplink" "$UPLINK"
+		json_add_string "log" "/tmp/xxeasymesh-join-ap.log"
+		json_dump
+		;;
+	esac
+	;;
+esac

@@ -1,0 +1,19 @@
+{
+  "id": "h3c_hl202du",
+  "inherits": "mtk_turnkey",
+  "display_name": "H3C HL202-DU (CU FTTR/EasyMesh)",
+  "priority": 100,
+  "match": {
+    "al_mac_ouis": ["44:76:09"]
+  },
+  "wire": {
+    "beacon_report_0x9a_len": 29
+  },
+  "wsc": {
+    "enable_multiap_ext_subelem": true
+  },
+  "quirks": {
+    "dual_m2_hidden_bh": true,
+    "bh_m2_mode": "dual_fh_bh"
+  }
+}
