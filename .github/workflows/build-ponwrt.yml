@@ -1190,8 +1190,16 @@ jobs:
             # subdir.mk 把真错误折叠成 `ERROR: <子目录> failed to build.`。
             # 整棵树 -j1 / -j1 V=s 重试两遍对确定性编译错误毫无帮助，却要再烧
             # 几十分钟。直接从这行取出出错的子目录，只重跑它（V=s，几秒）。
-            FAILED_SUB=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
-              | tail -1 | sed 's/^ERROR: //; s/ failed to build$//' || true)
+            # 并行 -jN 下多个子目录会同时失败，最后打印的往往是下游的
+            # target/linux；真因通常是最早那条（package/install / package/xxx）。
+            # 取首条用于定位，同时把全部列出来，避免把下游症状当成根因。
+            FAILED_SUBS=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
+              | sed 's/^ERROR: //; s/ failed to build$//' | awk '!seen[$0]++' || true)
+            if [ -n "$FAILED_SUBS" ]; then
+              echo "所有失败子目录（按出现顺序）:"
+              printf '  %s\n' "$FAILED_SUBS"
+            fi
+            FAILED_SUB=$(printf '%s\n' "$FAILED_SUBS" | grep -v '^$' | head -1 || true)
             case "$FAILED_SUB" in
               target/linux) VERBOSE_TARGET="target/linux/install" ;;
               package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
@@ -1218,14 +1226,44 @@ jobs:
             cp -f "$LOGDIR/build.log" "$LOGDIR/failure.log" 2>/dev/null || true
 
             echo "::group::失败定位 —— 真实错误行"
-            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found" \
-              "$LOGDIR/build.log" | tail -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最早 40 条错误行（真因常在这里，别只翻末尾）----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | head -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最后 40 条错误行 ----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | tail -40 || true
             echo "---- 最后 40 行 ----"
             tail -40 "$LOGDIR/build.log" || true
             echo "::endgroup::"
 
+            # rootfs 目录由 package/install 生成；单独重跑 target/linux/install
+            # 不会建它。若它不存在，initramfs / mksquashfs 必然报
+            # "Cannot open root-airoha" / "Cannot stat source directory"
+            # —— 那是下游症状，不是根因。先补跑 package/install 取真错。
+            ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+            PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+            if [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+              echo "::error::包阶段整体没有产出：rootfs=${ROOTDIR:-无} / bin/packages=${PKG_OUT:-无}"
+              echo "::error::真因在第一次 make -j${JOBS} 的 package/install，不在内核编译；"
+              echo "::error::别被下面 'Cannot open root-airoha' / 'Cannot stat source directory' 带偏。"
+              echo "::group::补跑 package/install（生成 rootfs，取首错）"
+              make -j1 V=s package/install > "$LOGDIR/package-install.log" 2>&1 || true
+              grep -nE -B2 -A20 "ERROR|error:|\*\*\* |unable to select|no such package|Collected errors|apk " \
+                "$LOGDIR/package-install.log" | head -150 || true
+              echo "---- package-install.log 末尾 60 行 ----"
+              tail -60 "$LOGDIR/package-install.log" || true
+              echo "::endgroup::"
+              ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+              PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+              if [ -d "$ROOTDIR" ]; then
+                echo "✅ package/install 补跑后 rootfs 已建立: $ROOTDIR"
+              else
+                echo "::error::package/install 补跑后 rootfs 仍未建立 —— 按上面的首错修"
+              fi
+            fi
+
             if grep -qE "target/linux.*failed to build" "$LOGDIR/build.log"; then
-              echo "::group::单独重跑 target/linux install（这一层才是真错误）"
+              echo "::group::单独重跑 target/linux install（下游层；若报 root-airoha 缺失，真因见上面的 package-install.log）"
               # ⚠ 不能写 `make -C target/linux install`：TOPDIR/INCLUDE_DIR 由父 make
               # 传下去，单独调用会把 include 拼成 /default-packages.mk（假错误）。
               make -j1 V=s target/linux/install > "$LOGDIR/install.log" 2>&1 || true
@@ -1247,6 +1285,13 @@ jobs:
               ' tmp/.targetinfo 2>/dev/null)
               if [ -z "$DEVPKGS" ]; then
                 echo "tmp/.targetinfo 里没有 DEVICE_${PROFILE} 的包列表（元数据没生成？）"
+              elif [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+                # 包阶段整体没跑完时，对账必然全红（N 个包一起"没 .apk"），
+                # 那不是「各自 KCONFIG 没开」，别把排查方向指错。
+                echo "::error::包阶段整体没有产出（rootfs / bin/packages 缺失），逐包对账无意义。"
+                echo "::error::这不是 N 个包各自 KCONFIG 没开；先看 package-install.log 的首错。"
+                echo "::error::最常见：apk 组装 rootfs 时删除一个未编出的包（DEVICE_PACKAGES 的 -pkg 减项），"
+                echo "::error::        在 configs/${PROFILE}.config 补 CONFIG_PACKAGE_<包>=y 让包编出来即可。"
               else
                 MISSING=""; N=0
                 for p in $DEVPKGS; do
