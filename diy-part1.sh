@@ -651,4 +651,39 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
 else
   echo "未启用任何第三方插件"
 fi
+
+# =========================================================
+# 内核 config 补洞：Kconfig 里有、target 的 config-6.x 里没有的符号
+#
+# 症状（run 438，2026-12-07）：内核编到一半被交互式提问打断
+#   * Restart config...
+#         Airoha WED support (NET_AIROHA_SOC_WED) [N/y/?] (NEW)
+#   Error in reading or end of file.
+# 随后 subdir.mk 只打一行 `ERROR: target/linux failed to build.`，world 中断。
+# 因为 world 的顺序是 target/compile → package/compile → package/install
+# → target/install，内核这步一挂，包阶段根本没开始，rootfs 也就不存在，
+# 后面 initramfs / mksquashfs 报 "Cannot open root-airoha" 全是下游症状。
+# 同一棵树重跑有时又能过（conf 读到 EOF 后退化成默认值继续编），但 .config
+# 一变就触发内核全量重编（20 分钟起步），纯属随机税。
+#
+# ⚠ 只能写进 target 的 config-6.x：CONFIG_KERNEL_xxx 不是 Kconfig 符号，
+#   写进 .config 会被 make defconfig 丢掉。
+# ⚠ 本文件是 an7581/an7583/en7523 三个子目标一起扫，漏哪个都会犯同样的病。
+# =========================================================
+KERNEL_CONFIG_FIX="
+# CONFIG_NET_AIROHA_SOC_WED is not set
+"
+for kconf in target/linux/airoha/*/config-6.*; do
+  [ -f "$kconf" ] || continue
+  while IFS= read -r kline; do
+    [ -n "$kline" ] || continue
+    ksym=$(printf '%s' "$kline" | sed -E 's/^#?[[:space:]]*CONFIG_([A-Za-z0-9_]+).*/\1/')
+    if grep -qE "^(# )?CONFIG_${ksym}([= ]|$)" "$kconf"; then
+      continue
+    fi
+    printf '%s\n' "$kline" >> "$kconf"
+    echo "✅ $kconf 补 $ksym（Kconfig 里是 NEW，不补就会在 CI 里被 conf 追问）"
+  done <<< "$KERNEL_CONFIG_FIX"
+done
+
 echo "🎉 diy-part1.sh 执行完毕"
