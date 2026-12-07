@@ -892,12 +892,37 @@ jobs:
               echo "  2) targetinfo 里的 profile 列表:"
               grep '^Target-Profile: ' "$TI" | sed 's/^/     /' | head -20
             else
+              # DEVICE_PACKAGES 允许「继承模板加包、机型再 -pkg 减包」，负项优先级更高。
+              # 先收集所有减项：校验正项时把已被抵消的排除，否则会把上游有意的
+              # 减包（如 nokia_xg-040g-tf-ubi 的 -kmod-regulator-userspace-consumer）
+              # 误判成「包没被选中」而 exit 1。减项也要剥掉 :variant 后缀。
+              REMOVED=" "
+              for p in $DEVPKGS; do
+                case "$p" in
+                  -*) rp="${p#-}"; rp="${rp%%:*}"; REMOVED="$REMOVED $rp " ;;
+                esac
+              done
+
               MISS_DEV=""
               MOD_ONLY=""
+              SKIP_REMOVED=""
               CHK=0
               for p in $DEVPKGS; do
                 case "$p" in -*) continue ;; esac      # DEVICE_PACKAGES 里的 -pkg 是移除项
                 p=${p%%:*}                              # 去掉 pkg:variant 的变体后缀
+                case "$p" in "~"*) p="${p#\~}" ;; esac  # ~pkg = 只编不装，仍需包被编出来
+                # 被 -pkg 抵消：上游本就不把它装进 rootfs，不算漏选。
+                # 只做软提示：包没编出来时，apk 删除不存在的包仍可能在组装阶段失败。
+                case "$REMOVED" in
+                  *" $p "*)
+                    SKIP_REMOVED="$SKIP_REMOVED $p"
+                    if ! grep -qx "CONFIG_PACKAGE_${p}=y" .config && \
+                       ! grep -qx "CONFIG_PACKAGE_${p}=m" .config; then
+                      echo "::warning::$p 被 -pkg 减掉且未编出；若 apk 组装时报删除不存在的包，在 configs/${PROFILE}.config 补 CONFIG_PACKAGE_${p}=y"
+                    fi
+                    continue
+                    ;;
+                esac
                 CHK=$(( CHK + 1 ))
                 # =y 与 =m 都算「会编出来」；符号整个不存在才致命
                 if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then
@@ -909,6 +934,10 @@ jobs:
                 fi
               done
 
+              if [ -n "$SKIP_REMOVED" ]; then
+                echo "ℹ 以下包被 DEVICE_PACKAGES 的 -pkg 减掉，未计入闭环校验:$SKIP_REMOVED"
+              fi
+
               if [ -n "$MOD_ONLY" ]; then
                 echo "::warning::以下包是 =m（只编包不默认安装，靠 DEVICE_PACKAGES 显式 apk add）:$MOD_ONLY"
               fi
@@ -919,8 +948,8 @@ jobs:
                 echo "--- 逐个诊断 ---"
                 for p in $MISS_DEV; do
                   echo "▸ ${p}"
-                  echo "    元数据记录: $(grep -c "^Package: ${p}\$" tmp/.packageinfo 2>/dev/null || echo 0) 条"
-                  echo "    配置符号:   $(grep -c "^config PACKAGE_${p}\$" tmp/.config-package.in 2>/dev/null || echo 0) 条"
+                  echo "    元数据记录: $(grep -c "^Package: ${p}\$" tmp/.packageinfo 2>/dev/null || true) 条"
+                  echo "    配置符号:   $(grep -c "^config PACKAGE_${p}\$" tmp/.config-package.in 2>/dev/null || true) 条"
                   echo "    在 .config: $(grep -E "^(# )?CONFIG_PACKAGE_${p}[= ]" .config 2>/dev/null | head -1 | sed 's/^ *//' || echo 无)"
                   echo "    image 引用: $(grep -rn "${p}" target/linux/airoha/image/*.mk 2>/dev/null | head -2 | sed 's/^ *//' || echo 无)"
                 done
@@ -1328,16 +1357,39 @@ jobs:
               if [ -z "$DEVPKGS" ]; then
                 echo "tmp/.targetinfo 里没有 DEVICE_${PROFILE} 的包列表（元数据没生成？）"
               else
-                MISSING=""; N=0
+                # 与 Validate configuration 的闭环校验保持一致：-pkg 减项优先级更高。
+                # 被减掉的包本就不装进 rootfs，没有 .apk 不算缺包，别把排查方向带偏。
+                APK_REMOVED=" "
+                for p in $DEVPKGS; do
+                  case "$p" in
+                    -*) rp="${p#-}"; rp="${rp%%:*}"; APK_REMOVED="$APK_REMOVED $rp " ;;
+                  esac
+                done
+
+                MISSING=""; N=0; APK_SKIP=""
                 for p in $DEVPKGS; do
                   case "$p" in -*) continue ;; esac
                   p=${p%%:*}
+                  case "$p" in "~"*) p="${p#\~}" ;; esac
+                  case "$APK_REMOVED" in
+                    *" $p "*)
+                      APK_SKIP="$APK_SKIP $p"
+                      if ! ls bin/packages/*/*/"$p"-*.apk >/dev/null 2>&1 && \
+                         ! ls bin/targets/*/*/packages/"$p"-*.apk >/dev/null 2>&1; then
+                        echo "  ℹ $p 被 -pkg 减掉且未生成 .apk（符合上游意图，不算缺包）"
+                      fi
+                      continue
+                      ;;
+                  esac
                   N=$(( N + 1 ))
                   if ! ls bin/packages/*/*/"$p"-*.apk >/dev/null 2>&1 && \
                      ! ls bin/targets/*/*/packages/"$p"-*.apk >/dev/null 2>&1; then
                     MISSING="$MISSING $p"
                   fi
                 done
+                if [ -n "$APK_SKIP" ]; then
+                  echo "ℹ 以下包被 DEVICE_PACKAGES 的 -pkg 减掉，未计入 .apk 对账:$APK_SKIP"
+                fi
                 if [ -n "$MISSING" ]; then
                   echo "::error::DEVICE_PACKAGES 共 ${N} 个，以下包没有生成 .apk:$MISSING"
                   echo "→ 这些包要么内核 KCONFIG 没开（KernelPackage 生成空包/不生成），"
