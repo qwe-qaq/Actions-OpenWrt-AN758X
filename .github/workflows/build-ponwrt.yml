@@ -1709,6 +1709,7 @@ jobs:
           files: |
             ${{ env.FIRMWARE }}/*.bin
             ${{ env.FIRMWARE }}/*.ubi
+            ${{ env.FIRMWARE }}/*.fip
             ${{ env.FIRMWARE }}/*.img
             ${{ env.FIRMWARE }}/*.img.gz
             ${{ env.FIRMWARE }}/*.itb
