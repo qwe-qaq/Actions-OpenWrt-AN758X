@@ -81,7 +81,6 @@ on:
           - znxt_zn504xg-d
           - znxt_zn515xg-d
           - h3c_hm2004-du
-          - nokia_xg-040g-mf
           - nokia_xg-040g-mf-ubi
       opt_arm64ce:
         description: 'arm64 汇编加密实现（AN7581 走 NEON 位切片 / AN7583 走 CE，按 SoC 自动选）'
