@@ -18,6 +18,8 @@ env:
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
+  # 发布前清掉滚动 Release 里非白名单的历史资产（默认开，可关）
+  PRUNE_RELEASE: ${{ github.event.inputs.prune_release || 'true' }}
   USE_DL_CACHE: true
   USE_CCACHE: false
   CCACHE_MAXSIZE: 2G
@@ -145,6 +147,14 @@ on:
         default: 'qwe'
       upload_release:
         description: '固件发布到 Release（false 则只传 Artifact）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      prune_release:
+        description: '发布前清理滚动 Release 里的非白名单历史资产（只留机型 ZIP / sysupgrade）'
         required: false
         default: 'true'
         type: choice
@@ -1827,10 +1837,13 @@ jobs:
 
   # 单一 Release 发布：聚合本轮所有机型固件到一个 Release
   #   · build job 不再各自建 tag，只传 OpenWrt_firmware_<device>_<date> artifact
-  #   · 同名文件（profiles.json / sha256sums）必须处理，否则 13 个机型互相覆盖：
+  #   · Release 资产只保留两类：
   #       ① 每个机型整目录打成一个 zip，包内文件名原样保留（owut/ASU 可用）
-  #       ② 平铺主固件（文件名自带机型，天然不冲突），通用名文件加机型前缀
-  #   · 固定 tag = ponwrt-batch-<分支>，重编更新同一个滚动页
+  #       ② 平铺的 sysupgrade 固件包（文件名自带机型 + 时间戳，天然不冲突）
+  #     factory / ubi / kernel / rootfs / manifest / profiles.json / sha256sums
+  #     等其余产物只在 ZIP 里，不再平铺上传；同名时给 sysupgrade 包加机型前缀。
+  #   · 固定 tag = ponwrt-batch-<分支>，重编更新同一个滚动页；
+  #     默认先清掉该 Release 里非白名单的历史资产（PRUNE_RELEASE=false 可关）。
   publish:
     name: Publish one release
     needs: [prepare, build]
@@ -1892,12 +1905,17 @@ jobs:
                           p = os.path.join(root, f)
                           z.write(p, os.path.relpath(p, d))
 
-              # ② 平铺：主固件原名（含机型，不冲突）；通用名文件加机型前缀
+              # ② 平铺：只放 sysupgrade 固件包；其余产物（factory / ubi /
+              #    kernel / rootfs / manifest / profiles.json / sha256sums …）
+              #   只留在机型 zip 里，不进 Release。多机型撞名时加机型前缀防覆盖。
               for f in sorted(glob.glob(os.path.join(d, '*'))):
                   if not os.path.isfile(f):
                       continue
                   b = os.path.basename(f)
-                  out = '%s-%s' % (dev, b) if b in ('profiles.json', 'sha256sums') else b
+                  low = b.lower()
+                  if 'sysupgrade' not in low or low.endswith(('.manifest', '.json', '.sig', '.sha256', '.md5', '.txt')):
+                      continue
+                  out = b
                   if os.path.exists(os.path.join('release-assets', out)):
                       out = '%s-%s' % (dev, out)
                   shutil.copy2(f, os.path.join('release-assets', out))
@@ -1925,9 +1943,9 @@ jobs:
               '',
               '### 资产说明',
               '',
-              '- `OpenWrt_firmware_<机型>.zip`：该机型**完整固件目录**（含 `profiles.json` / `sha256sums`），解压即用',
-              '- 平铺的 `.itb` / `.bin` / `.ubi` / `.manifest` 等：主固件，文件名自带机型，可直接下载',
-              '- `<机型>-profiles.json` / `<机型>-sha256sums`：为避免多机型同名覆盖加了前缀；**下载后去掉前缀**，与对应固件放同一目录即可（owut/ASU 需要）',
+              '- `OpenWrt_firmware_<机型>.zip`：该机型**完整固件目录**（含 `profiles.json` / `sha256sums` / factory / ubi 等），解压即用；owut/ASU 所需文件都在包内，无需另外下载',
+              '- 平铺的 `*sysupgrade*`：sysupgrade 固件包，文件名自带机型与时间戳，可直接下载刷机',
+              '- Release 只保留以上两类资产；其余产物请从对应机型的 ZIP 里取',
               '',
               '### 机型整机包校验和',
               '',
@@ -1938,7 +1956,7 @@ jobs:
           lines += [
               '',
               '---',
-              '> 固定 tag `ponwrt-batch-%s` 为滚动发布页；`FW_TS_NAME=true` 时固件名带时间戳，历史资产不删除，按时间戳取最新。' % branch,
+              '> 固定 tag `ponwrt-batch-%s` 为滚动发布页；`FW_TS_NAME=true` 时 sysupgrade 名带时间戳，同名新包会累积，按时间戳取最新。非白名单的历史资产默认在发布前清理。' % branch,
               '> 安装前请用 AN758x-Stock2UBI 备份原厂 flash，刷机后恢复 PON/校准数据。',
           ]
           with open('release.txt', 'w', encoding='utf-8') as fp:
@@ -1953,6 +1971,32 @@ jobs:
               n, tag, len(os.listdir('release-assets'))))
           PY
 
+      # 滚动 tag 不会自动清旧资产：把历史累积的非白名单文件（factory / ubi /
+      # manifest / profiles.json / sha256sums 等）删掉，页面只剩 zip + sysupgrade。
+      # 这些内容在每个机型 zip 里都有一份，删除不会丢产物；不想清理把 prune_release 设 false。
+      - name: Prune stale release assets
+        if: env.UPLOAD_RELEASE == 'true' && env.PRUNE_RELEASE == 'true' && steps.chk.outputs.has == 'true' && steps.prep.outputs.count != '0'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prep.outputs.release_tag }}
+        run: |
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
+          if [ -z "$REL_ID" ]; then
+            echo "Release $TAG 还不存在，跳过清理"
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$REL_ID/assets" \
+            --jq '.[].name' 2>/dev/null \
+          | while IFS= read -r a; do
+              [ -n "$a" ] || continue
+              case "$a" in
+                OpenWrt_firmware_*.zip|*sysupgrade*) echo "保留: $a"; continue ;;
+              esac
+              echo "删除非白名单资产: $a"
+              gh release delete-asset "$TAG" "$a" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+            done
+
       - name: Upload firmware to ONE release
         if: env.UPLOAD_RELEASE == 'true' && steps.chk.outputs.has == 'true' && steps.prep.outputs.count != '0'
         uses: softprops/action-gh-release@v2
@@ -1964,4 +2008,7 @@ jobs:
           body_path: release.txt
           make_latest: true
           fail_on_unmatched_files: false
-          files: release-assets/*
+          # 双 glob 兜底：即便 release-assets 里混进别的文件，也只传这两类
+          files: |
+            release-assets/*.zip
+            release-assets/*sysupgrade*
