@@ -270,7 +270,7 @@ fi
 # 源 Enceka/luci-app-airoha-npu v1.4.0（独立维护，自带 zh_Hans / es 翻译，
 # po 主名已是 airoha-npu.po；根目录直接是包结构，无「根目录+同名子目录」坏结构）。
 if [ "$ADD_AIROHA_NPU" = "true" ]; then
- if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" main; then
+ if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" qdma-cma-pool; then
  echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
  exit 1
  fi
