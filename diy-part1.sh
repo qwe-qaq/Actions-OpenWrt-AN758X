@@ -42,8 +42,10 @@ ADD_LUCI_APP=true       # qwe-qaq/luci-app 仓库（monorepo）
                         #   ├─ luci-app-natmode     NAT 类型三选一（网络 → NAT 类型）
                         #   ├─ luci-app-pon-status  PON 光模块卡片（概览页「系统」下一格）
                         #   ├─ luci-app-igmpproxy    IGMP Proxy 组播代理 Web 界面
-                        #   └─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
-                        #      ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+                        #   ├─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
+                        #   │  ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+                        #   └─ luci-app-fttr-bootsel 开机选 FTTR 开/关（系统 → fttr状态）
+                        #      ★仅 h3c_hm2004-du 的 config =y：改写 U-Boot env 切 FIT 配置
 ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界面
                         #   源是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
                         #   （不走 git clone：上游只发 tar.gz，没有源码仓）
@@ -81,17 +83,18 @@ clone() {  # clone <url> <dir> [branch]
   return 1
 }
 # =========================================================
-# qwe-qaq/luci-app —— monorepo，四个 LuCI 插件：
-#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy / luci-app-ledpanel
+# qwe-qaq/luci-app —— monorepo，五个 LuCI 插件：
+#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy /
+#   luci-app-ledpanel / luci-app-fttr-bootsel
 # =========================================================
 if [ "$ADD_LUCI_APP" = "true" ]; then
   LUCI_APP_URL="https://github.com/qwe-qaq/luci-app"
   LUCI_APP_TMP="$(mktemp -d)/luci-app"
   if ! clone "$LUCI_APP_URL" "$LUCI_APP_TMP" main; then
-    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel 会被 defconfig 剔除"
+    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel / fttr-bootsel 会被 defconfig 剔除"
     exit 1
   fi
-  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel; do
+  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel luci-app-fttr-bootsel; do
     if [ ! -f "$LUCI_APP_TMP/$p/Makefile" ]; then
       echo "::error::$LUCI_APP_TMP/$p/Makefile 不存在，包无法被索引"
       exit 1
@@ -572,6 +575,12 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_AIROHA_NPU" = "true" ] && REQUIRED="$REQUIRED luci-app-airoha-npu"
   if [ "$ADD_LUCI_APP" = "true" ]; then
     REQUIRED="$REQUIRED luci-app-natmode luci-app-pon-status luci-app-igmpproxy"
+    # fttr-bootsel 只在 HM2004-DU 的 config 里 =y（切 FIT 配置依赖 pbs05 U-Boot
+    # 的 boot_production + 双配置 itb），别的机型不装，故按 PROFILE 收口，
+    # 免得它们因这个包没进索引而误报失败。HM2004 上缺了就是没有「系统 → fttr状态」。
+    if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+      REQUIRED="$REQUIRED luci-app-fttr-bootsel"
+    fi
   fi
 
   # 与 configs/*.config 里 =y 的包一一对应；没进索引的会被 defconfig 静默剔除。
