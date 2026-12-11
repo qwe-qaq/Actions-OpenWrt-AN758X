@@ -182,11 +182,6 @@ NPU 固件由 ponwrt 自带 `linux-firmware` 提供，不在本仓库，工作�
 - 单机型 Release 是滚动页且固件名带时间戳，同名新包会累积，需要手动清理或靠旧 tag 清理策略；批量流程有 `prune_release` 兜底。
 - XxEasyMesh 的 `xxeasymeshd` 是 7.4 MiB 预编译二进制，装不进小 flash 的机型就把 `ADD_XXEASYMESH` 和两份配置里的 `=y` 一起关掉。
 
-### 与旧描述不一致的地方
-
-- 旧 README 写「AN4475-G2 不启用 `ADD_FTTR`」：当前 `diy-part1.sh` 与 `configs/fiberhome_an4475-g2.config` 已接入 `kmod-fiberhome-fsl` + `openwrt-fttr` + `luci-app-fttr`，只是没有 H3C 的 FPGA 固件。
-- 旧 README 写「FTTR 依赖私有仓库、缺凭证退出」：代码默认指向公开仓库，先做匿名可见性探测，公开时零凭证；凭证链路只留给私有镜像，且 `private_repo=none` 可整体跳过。
-- 旧 README 写「四个工作流」「插件全部默认开启」「通用 config 是 `configs/an7581.config` / `an7583.config`」：实际是 6 个工作流、Fluent 三项默认 `false`、12 份按机型命名的 diffconfig。
 
 ## 致谢
 
