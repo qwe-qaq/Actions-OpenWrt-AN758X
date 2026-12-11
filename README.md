@@ -1,243 +1,200 @@
 # PonWrt CI — Airoha AN758x PON 云编译
 
-面向 Airoha **AN7581 / AN7583** PON 光猫的 GitHub Actions 编译仓库。基于 [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt) 模板重构，源码默认指向 [pbs05/ponwrt](https://github.com/pbs05/ponwrt)（`master` 分支）。提供机型选择、滚动构建缓存、插件裁剪、固件发布与缓存维护工作流，无需本地搭建 OpenWrt 编译环境。
+自用仓库。基于 [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt) 模板重构，用 GitHub Actions 编译 Airoha **AN7581 / AN7583** PON 光猫固件。源码可选 `pbs05/ponwrt` 或 `qwe-qaq/ponwrt`（分支 `master`），带机型选择、滚动构建缓存、FTTR 下行控制面、固件发布。
 
 ## 目录
 
-- [特性概览](#特性概览)
-- [支持的设备](#支持的设备)
+- [仓库结构](#仓库结构)
 - [快速开始](#快速开始)
-- [工作流说明](#工作流说明)
-- [构建参数](#构建参数)
-- [插件与功能开关](#插件与功能开关)
-- [FTTR 全光组网（HM2004-DU）](#fttr-全光组网hm2004-du)
-- [构建缓存说明](#构建缓存说明)
+- [工作流](#工作流)
+- [构建输入](#构建输入)
+- [机型与配置](#机型与配置)
+- [插件与包](#插件与包)
+- [构建流程与校验](#构建流程与校验)
+- [构建缓存](#构建缓存)
+- [固件发布与产物](#固件发布与产物)
 - [NPU 固件](#npu-固件)
-- [加密加速](#加密加速)
-- [常见问题排查](#常见问题排查)
+- [排错](#排错)
 - [已知限制](#已知限制)
 - [致谢](#致谢)
 
-## 特性概览
+## 仓库结构
 
-- 支持 **AN7581 / AN7583** 两类 SoC，可按设备 `profile` 精准构建，写错在校验阶段直接报错退出。
-- GitHub Actions 手动触发，无需本地准备编译环境。
-- 滚动式构建缓存：分别缓存 host 工具、交叉工具链与 ccache，并带 `actions/cache` + Release 双通道与保活机制。
-- 可选使用 runner 预编译的 Go / Rust / LLVM，首次构建可省 1.5~2.5 小时。
-- 内置常用 LuCI 应用、DNS / 代理工具、Tailscale、EasyTier 等可选组件，开关集中在 `diy-part1.sh`。
-- 可选开启 FTTR 全光组网（依赖公开仓库，无需凭证）。
-- 仅 `scope=firmware` 且编译成功时才发 Release；工具链预热不发布。
-
-## 支持的设备
-
-### AN7581
-
-| Profile | 说明 |
+| 路径 | 内容 |
 |---|---|
-| `fiberhome_hg5382a` | FiberHome HG5382A |
-| `fiberhome_an4475-g2` | FiberHome AN4475-G2；构建时 `source` **必须** 选 `fork` |
-| `fiberhome_hg5585f-ct` | FiberHome HG5585F-CT |
-| `fiberhome_hg5585f-cu` | FiberHome HG5585F-CU |
-| `gemtek_xg2010g` | Gemtek XG2010G |
-| `nokia_xg-040g-md-ubi` | Nokia XG-040G-MD（UBI） |
-| `nokia_xg-040g-tf-ubi` | Nokia XG-040G-TF（UBI） |
-| `unionman_ung00a` | Unionman UNG00A |
-| `znxt_zn504xg-d` | ZNXT ZN504XG-D |
-| `znxt_zn515xg-d` | ZNXT ZN515XG-D |
-| `h3c_hm2004-du` | H3C HM2004-DU；FTTR 主网关，见 [FTTR 全光组网](#fttr-全光组网hm2004-du) |
-
-### AN7583
-
-| Profile | 说明 |
-|---|---|
-| `nokia_xg-040g-mf-ubi` | Nokia XG-040G-MF（UBI） |
+| `.github/workflows/` | 6 个工作流：单机型构建、批量构建、缓存预热、保活、清理、FTTR 拉取测试 |
+| `configs/` | 12 份按机型命名的精简 diffconfig，加载后必须 `make defconfig` 展开 |
+| `diy-part1.sh` | feeds 装完后拉取 / 拷贝可选包到 `package/custom`，重建包索引 |
+| `diy-part2.sh` | 时区、5G 无线、概览页 CPU 行、固件版本后缀、加密可选包 |
+| `files/` | 覆盖进源码树的 `/sbin/cpuusage`、`/sbin/tempinfo` 与 `uci-defaults` 脚本 |
+| `packages/` | 随仓库携带的 `xxeasymesh` 2.0.3 与 `luci-app-xxeasymesh`（aarch64 预编译，无源码仓） |
+| `scripts/` | 缓存、defconfig、host/Rust 预编译、cargo 补丁、LuCI 补丁、凭证 askpass 等 |
 
 ## 快速开始
 
-免费 runner 单次上限 6 小时（job 350 分钟），首次全量编译（工具链 + 内核 + 全包）大概率超时，建议按以下顺序跑：
+免费 runner 单次上限 6 小时（job 350 分钟），首次冷编译大概率超时，建议按这个顺序跑：
 
-1. **Warm Build Cache**：`soc` 同时勾选 `an7581` 与 `an7583`，`prebuilt_host` 选「预编译」，先把工具链缓存建起来。
-2. **Build PonWrt**：选 `soc` → 选 `profile` → `scope=firmware`。
-3. 编译完成后，从 Releases 页面或对应 workflow run 的 Artifacts 下载固件。
+1. **Warm Build Cache**：选 `soc`、`source`、`prebuilt_host`，先建工具链缓存。
+2. **Build PonWrt**：选 `soc` / `profile` → `scope=firmware` 出固件。
+3. 编完从 Releases 或 workflow run 的 Artifacts 取固件；仍超时就精简 `configs/<机型>.config` 里的包。
 
-> 预热不是必选。缓存是滚动式的，跳过预热、首次 `firmware` 跑完也会自动存下工具链；预热只是给怕超时的人用的。仍然超时的话，把 `configs/*.config` 里不需要的 `luci-app` / 语言包删掉再提交。
+**默认值的坑**：主流程 `build-ponwrt.yml` 手动触发时 `source` 默认 `fork`、`profile` 默认 `fiberhome_an4475-g2`；`warm-cache.yml` 的 `source` 默认却是 `pbs05/ponwrt`。缓存 key 前缀含源站，两边不一致就白预热——预热时把 `source` 改成和正式构建一样。同理 `prebuilt_host` 两种模式各有一条缓存线，预热与主流程必须同模式。
 
-## 工作流说明
+不预热也能直接跑 `firmware`：缓存是滚动式的，首次跑完会自动存下工具链。
 
-| 工作流 | 触发方式 | 作用 |
+## 工作流
+
+| 工作流 | 触发 | 作用 |
 |---|---|---|
-| `build-ponwrt.yml` | 手动 | 恢复缓存 → 编译 → 存新缓存 → 删旧代缓存 |
-| `warm-cache.yml` | 手动 / 每周一 03:17 | 预热工具链缓存；`soc` 与 `prebuilt_host` 各三选一，两个都选「和」时 4 个 job 并行 |
-| `cache-keepalive.yml` | 每 3 天 | 逐条真实恢复，避开 `actions/cache` 的 7 天未访问回收 |
-| `cache-clean.yml` | 手动 / 每周一 04:20 | `rollover` 每族留最新一代 / `backup` 只清 Release 备份 / `all` 全删 |
+| `build-ponwrt.yml` | 手动 / `repository_dispatch` | 单机型构建：恢复缓存 → 编译 → 存缓存 → 轮换旧代 → 发布固件 |
+| `Build-PonWrt-all.yml` | 手动 / `repository_dispatch` | 按 `configs/*.config` 展开机型矩阵，每个机型一个 job，最后聚合到**一个** Release |
+| `warm-cache.yml` | 手动 / 每周一 03:17 UTC | 预热工具链缓存，`soc × host_mode` 矩阵最多 4 个 job（`max-parallel: 2`） |
+| `cache-keepalive.yml` | 每 3 天 00:00 UTC / 手动 | 按前缀列出最新一代并真实恢复，刷新 `actions/cache` 的 7 天访问时间；`dry_run=true` 只列不恢复 |
+| `cache-clean.yml` | 手动 / 每周一 04:20 UTC | `rollover` / `backup` / `prefix` / `all` / `runs` 五种清理模式 |
+| `test-private-repo.yml` | 手动 | 不编译，专门验证 FTTR 仓库「匿名探测 → 取令牌 → 注入 → 真实 clone → 包结构断言」链路 |
 
-## 构建参数
+`cache-clean.yml` 的模式：`rollover` 每族只留最新一代（含 dl）；`backup` 只清 Release 旧备份；`prefix` 删指定前缀；`all` 连 Release 备份一起删；`runs` 清构建历史（`workflow`、`keep_runs`、`cancel_running`），定时任务固定走 `rollover`。
 
-### `build-ponwrt.yml`
+## 构建输入
 
-| 参数 | 可选值 | 说明 |
+### `build-ponwrt.yml` 手动输入
+
+| 输入 | 默认值 | 说明 |
 |---|---|---|
-| `source` | `pbs05/ponwrt` / `fork` | 编译哪个源码仓库；**必须与缓存预热时一致**，否则缓存前缀对不上 |
-| `branch` | 默认 `master` | 源码分支 |
-| `soc` | `an7581` / `an7583` | 目标 SoC |
-| `profile` | 机型列表 / `all` | 设备标识；写错会在 `Validate configuration` 直接报错退出，不会静默全编 |
-| `scope` | `firmware` / `toolchain-only` | 后者只建工具链缓存，不出固件、不发 Release |
-| `prebuilt_host` | `true`（默认）/ `false` | `true` 用 runner 的 Go/Rust/LLVM，快 1.5~2.5 小时；`false` 全部从源码编，产物可复现 |
-| `ignore_cache` | `false` / `true` | 跳过缓存恢复强制重编（仍会存新一代） |
-| `upload_release` | `true` / `false` | `false` 只留 Artifact |
-| `opt_arm64ce` | `0` / `1` | ARM64 Crypto Extensions 加速，几乎总是开 |
-| `opt_chacha` | `0` / `1` | ChaCha20 优化，跑 Xray / sing-box / WireGuard 时开 |
-| `opt_eip93` | `0` / `1` | EIP93 引擎，建议保持关闭，见[加密加速](#加密加速) |
+| `source` | `fork` | `fork`（qwe-qaq/ponwrt）/ `pbs05/ponwrt`；必须和预热一致 |
+| `branch` | `master` | 源码分支 |
+| `soc` | `an7581` | 与机型冲突时以机型为准：`nokia_xg-040g-mf*` → an7583，其余 an7581 |
+| `profile` | `fiberhome_an4475-g2` | 12 个机型里选一个；choice 列表里**没有** `all` |
+| `scope` | `firmware` | `toolchain-only` 只建缓存，不出固件、不发 Release |
+| `prebuilt_host` | `true` | runner 的 Go/Rust/LLVM；`false` 全从源码编，产物可复现 |
+| `ignore_cache` | `false` | 跳过恢复强制重编，仍会存新一代 |
+| `release_backup` | `true` | 是否启用 Release 备份通道 |
+| `upload_release` | `true` | `false` 只传 Artifact |
+| `fw_author` | `qwe` | 固件版本后缀里的作者名 |
+| `private_repo` | `LazuliKao/openwrt-fttr` | FTTR 后端仓库，可选 `none`（此时 workflow 注入 `ADD_FTTR=false`） |
+| `private_repo_branch` | `main` | 后端仓库分支 |
+| `ssh` | `false` | `true` 且触发者是仓库所有者时开 tmate 调试会话 |
+| `opt_arm64ce` / `opt_chacha` / `opt_eip93` | `0` | 加密可选增强，见[客制化](#客制化) |
 
-### 缓存一致性要求
+`Build-PonWrt-all.yml` 额外有 `profiles`（逗号/空格/分号分隔，留空或 `all` = 展开全部单机型 config）、`max_parallel`（默认 3，只认 1~20）、`prune_release`（默认 `true`）。
 
-缓存 key 形如 `ponwrt-<源站>-<分支>-<SoC>-<prebuilt|source>-<上游提交号>`，因此以下任意项变化都会导致缓存无法精确命中：
+`repository_dispatch` 触发时所有 choice 输入为空，走 workflow 级 `env` 回退：源站回退 `pbs05/ponwrt`、`PRIVATE_REPO` 回退 `qwe-qaq/openwrt-fttr`。`FTTR_LUCI_REPO` 默认 `LazuliKao/luci-app-fttr`（`main`），但 `diy-part1.sh` 实际编译用的是该仓库的 `package` 分支。
 
-- `source`
-- `branch`
-- `soc`
-- `prebuilt_host`
+## 机型与配置
 
-**预热与正式构建必须使用相同配置**，否则预热白跑。
+仓库提供 12 份单机型精简配置，每份只写与基座的差异，加载后由 `make defconfig` 展开。`Load custom configuration` 把它 `cat >> .config`，`Apply device profile` 再清掉所有 `CONFIG_TARGET_DEVICE_*` 并只打开目标机型。
 
-## 插件与功能开关
+| SoC | 配置文件（profile） |
+|---|---|
+| AN7581 | `fiberhome_hg5382a`、`fiberhome_an4475-g2`、`fiberhome_hg5585f-ct`、`fiberhome_hg5585f-cu`、`gemtek_xg2010g`、`nokia_xg-040g-md-ubi`、`nokia_xg-040g-tf-ubi`、`unionman_ung00a`、`znxt_zn504xg-d`、`znxt_zn515xg-d`、`h3c_hm2004-du` |
+| AN7583 | `nokia_xg-040g-mf-ubi` |
 
-插件开关统一位于 `diy-part1.sh`，默认全部开启，与 `configs/an7581.config` / `an7583.config` 里的 `=y` 一一对应。关闭某个插件需**同步改两处**：
+**AN4475-G2**：板级 DTS / profile 只在 `qwe-qaq/ponwrt@master`，`source` 必须选 `fork`；factory UBI 卷为 2 MiB（`AN4-2MiB` 容器）。配置文件里还启用了 `luci-app-ledpanel`（PCA9555 的 15 颗灯）和下行 PON 的 FTTR 控制面。
 
-1. 脚本里 `ADD_xxx=false`；
-2. 两个通用 config 里删除或注释对应 `CONFIG_PACKAGE_xxx=y`（改成 `# ... is not set`）。
+**HM2004-DU**：FTTR 主网关，配置里启用 `kmod-h3c-fmcs` + `h3c-fmcs-firmware`（`FTTR_TOP.sbit`）+ `openwrt-fttr` + `luci-app-fttr` + `luci-app-fttr-bootsel`。
 
-只改一处会不一致：只关脚本 → `make defconfig` 把 `=y` 静默剔除；只关 config → 白 clone 一个仓库。
+`profile=all` 的代码分支仍在（会去找 `configs/<SoC>.config`），但本仓库没有 SoC 通用配置；单机型工作流选不到 `all`，批量请用 `Build-PonWrt-all.yml`。`warm-cache.yml` 预热时优先用**源码树自带**的 `configs/<SoC>.config`，其次才找本仓库的同名文件。
 
-| 开关 | 组件 | 备注 |
-|---|---|---|
-| `ADD_AIROHA_NPU` | `luci-app-airoha-npu` | NPU 卸载、CPU 频率、Frame Engine、PPE 流表 |
-| `ADD_LUCI_APP` | `luci-app-natmode`、`luci-app-pon-status`、`luci-app-igmpproxy` | NAT 类型三选一、PON 光模块卡片、IGMP Proxy 组播 Web 界面 |
-| `ADD_FLUENT` | `luci-theme-fluent` | 与 argon / bootstrap 可共存 |
-| `ADD_PASSWALL` | `luci-app-passwall` + xray-core / sing-box | 新版 passwall 内核按需安装，config 里另开两个 feeds 现成的 |
-| `ADD_OPENCLASH` | `luci-app-openclash` | ⚠ 拖 Ruby 进构建，首次 +20~40 分钟 |
-| `ADD_MOSDNS` | `luci-app-mosdns` | 本体用 feeds 的 mosdns |
-| `ADD_SMARTDNS` | `luci-app-smartdns` | 本体用 feeds 的 smartdns |
-| `ADD_TAILSCALE` | `luci-app-tailscale` | 本体用 feeds 的 tailscale |
-| `ADD_LUCKY` | `luci-app-lucky` | 含 lucky 本体 |
-| `ADD_OPENLIST` | `luci-app-openlist2` | 含 openlist2 本体 |
-| `ADD_EASYTIER` | `luci-app-easytier` + easytier | Rust 包，编译较慢 |
-| `ADD_POWEROFF` / `ADD_OWQ_WOL` / `ADD_WATCHDOG` / `ADD_TASKPLAN` | 同名 `luci-app-*` | 电源、唤醒、看门狗、计划任务 |
-| `ADD_OAF` | `luci-app-oaf` + appfilter / `kmod-oaf` | 含内核模块 |
-| `ADD_FTTR` | `openwrt-fttr` + `luci-app-fttr` | 仅 `h3c_hm2004-du` 生效，其余机型自动跳过 |
+## 插件与包
 
-### 仅使用 feeds 的组件
+`diy-part1.sh` 负责把包放进 `package/custom` 并重建索引（`make prepare-tmpinfo`），**是否编进固件由 `configs/<profile>.config` 里的 `CONFIG_PACKAGE_xxx=y` 决定**。脚本头部明确要求改两处：关开关时同步把对应配置行删掉或改成 `# ... is not set`；只改脚本，`defconfig` 会静默剔除 `=y`；只改配置，会白 clone 一个仓库。
 
-MOSDNS / SMARTDNS / PASSWALL / TAILSCALE 的本体（`mosdns` / `smartdns` / `xray-core` / `sing-box` / `tailscale`）feeds 里已有同名包，第三方源再拉一份会让索引出现两个同名 `Package`，`package-metadata` 按扫描顺序挑一个、行为不可预期。因此脚本只拷 LuCI 前端，本体一律用 feeds 的。
+默认 `true` 的开关：`ADD_AIROHA_NPU`、`ADD_LUCI_APP`、`ADD_PASSWALL`、`ADD_OPENCLASH`（⚠ 拖 Ruby/Rust，编译极慢）、`ADD_MOSDNS`、`ADD_LUCKY`、`ADD_TAILSCALE`、`ADD_OPENLIST`、`ADD_SMARTDNS`、`ADD_EASYTIER`、`ADD_POWEROFF`、`ADD_OWQ_WOL`、`ADD_WATCHDOG`、`ADD_TASKPLAN`、`ADD_OAF`、`ADD_XXEASYMESH`，以及 FTTR 系列。
 
-## FTTR 全光组网（HM2004-DU）
+默认 `false`：`ADD_FLUENT` / `ADD_FLUENT_LITE` / `ADD_FLUENT_DASH`（Fluent 主题三选一，lite 与 fluent 互斥）。
 
-`h3c_hm2004-du` 作为 FTTR 主网关时，需要 FTTR 驱动 / 控制端 / FPGA 固件与 LuCI 前端。**这两部分目前均已开源，无需任何凭证**，`diy-part1.sh` 会在该机型下自动拉取：
+当前 12 份 config 里实际 `=y` 的通用第三方包只有：`luci-app-airoha-npu`、`luci-app-pon-status`、`luci-app-natmode`、`luci-app-igmpproxy`、`xxeasymesh`、`luci-app-xxeasymesh`；`luci-app-ledpanel` 仅 AN4475-G2，`luci-app-fttr-bootsel` 仅 HM2004-DU。PassWall / OpenClash / DNS / VPN 等可选插件在配置第 19 节默认注释，`Validate configuration` 对 `luci-app-passwall` / `xray-core` / `sing-box` 未启用只给 warning。
 
-| 角色 | 仓库 | 内容 |
-|---|---|---|
-| 后端 | [LazuliKao/openwrt-fttr](https://github.com/LazuliKao/openwrt-fttr) | Rust 用户态 `fttrd` + 驱动（`/dev/fpga_mdio`，不走 `/dev/mem`、不劫持 `pon0`）+ FPGA 固件 |
-| 前端 | [LazuliKao/luci-app-fttr](https://github.com/LazuliKao/luci-app-fttr) | 纯 TypeScript TSX 的 LuCI 驾驶舱：光功率、拓扑、TR-069 同步等 |
+几个实现细节：
 
-- 开关：在 `diy-part1.sh` 中设置 `ADD_FTTR` 及其子开关；**仅对 `h3c_hm2004-du` 生效**，其他机型自动跳过。
-- Rust 离线限制：后端 Makefile 使用 `cargo install --locked --frozen`，`--frozen` 禁止联网。本仓库通过 `scripts/patch-cargo-offline.sh` 摘掉 `--frozen` / `--offline`，保留 `--locked` 锁版本。
-- 其他 FTTR 机型（如天邑 TYFZA1 等）同样是这两套仓库，接法一致。
-- 参考：开源发布说明与适配讨论见恩山论坛相关帖子。
+- `ADD_LUCI_APP` 来自 `qwe-qaq/luci-app` monorepo，一次拷 5 个包：natmode、pon-status、igmpproxy、ledpanel、fttr-bootsel。
+- `ADD_XXEASYMESH` 不 clone：直接把本仓库 `packages/xxeasymesh`（2.0.3，aarch64 静态二进制 `xxeasymeshd`，Web 7890）和 `packages/luci-app-xxeasymesh` 拷进 `package/custom`，并校验二进制存在。
+- MOSDNS / SMARTDNS / PASSWALL / TAILSCALE 本体 feeds 已有同名包，脚本只拷 LuCI 前端，避免索引出现两个同名 `Package`；`luci-app-mosdns` 额外带 `geo2txt`，watchdog 需连本体一起拷，OAF 拷 `luci-app-oaf` / `appfilter` / `kmod-oaf`。
+- 脚本还会从 immortalwrt 补回 `libffi` 定义（python3 `_ctypes` 需要 `ffi.h`）、清理重复嵌套包目录、校验 `tmp/.packageinfo` 必装项，并给 `target/linux/airoha/*/config-6.*` 补 `# CONFIG_NET_AIROHA_SOC_WED is not set`，避免内核 Kconfig 在 CI 里交互式追问。
 
-## 构建缓存说明
+## 构建流程与校验
 
-一份缓存 = 三个目录：
+主流程主要步骤：释放磁盘 + 8G swap → clone 源码 → 计算缓存 key → 恢复缓存（`actions/cache` → Release 备份）→ FTTR 可见性探测 / 凭证 → `feeds update/install` → `diy-part1.sh` → cargo 补丁 → 加载 `configs/<profile>.config` → 裁剪设备 profile → `diy-part2.sh` → host/Rust 预编译 → **Validate configuration** → 工具链补编 → `make download` → `make` 编译 → 存缓存 → 给 sysupgrade 加时间戳 → 上传 Artifact / 发布 Release。
 
-- `staging_dir/host*`：host 工具 + hostpkg（go / python 在这）
-- `staging_dir/tool*`：交叉编译器
-- `.ccache`：编译对象缓存
+`Validate configuration` 不只是 `make defconfig`：`scripts/defconfig.sh` 保证失败不被管道吞掉（失败打印尾部 60 行 + 汇总 `WARNING:`），随后硬校验 PON 关键包（`kmod-airoha-xpon`、`kmod-airoha-pon-frontend`、`airoha-pond`、`airoha-ponctl`、`luci-app-pon`）、四个状态插件、AN4475-G2 的 `luci-app-ledpanel`、`DEVICE_PACKAGES` 闭环（含 `-pkg` 减项处理），并对代理插件、中文包、加密符号、机型名做复核。编译失败时会收集 `build.log`、子目录 `openwrt-logs/**/compile.txt`、`install.log`、Rust 报告，写进 Summary 与 `build-logs-*` artifact（保留 14 天）。
 
-| 通道 | 介质 | 特点 |
-|---|---|---|
-| 快通道 | `actions/cache` | 秒级，但 7 天无访问即回收 |
-| 备份通道 | Release `cache-backup` 资产 | 慢（~1 GB），永不过期 |
+预编译 host 侧由 `scripts/prepare-build-host.sh`（Go external bootstrap、host LLVM BPF、关 Python PGO）与 `scripts/prepare-rust.sh`（按 feed 推导 target triple、装 std、冒烟测试、注入 `rust-prebuilt.mk`）完成；全部软失败，不支持时 warning 后退回源码编译。
 
-恢复顺序 ①→②，保存时两条都写（② 失败只 warning）。关键设计点：
 
-- tools / toolchain 是否重编取决于 `staging_dir` 里的 compile 戳，不取决于缓存里有没有 `build_dir`。
-- hostpkg（`golang` / `rust` / `python3`）的戳被拆在两处：`staging_dir/hostpkg/stamp/.<pkg>_installed` 跟缓存走，`build_dir/host/<pkg>/.built` 等不在缓存路径里。`source` 模式在编译结束时会把这三个戳单独冻到 `staging_dir/host/.builddir-stamps/`（只冻戳、不冻内容，压缩后 <10 KB），下轮 prepare 原样还原；`prebuilt` 模式不冻，宁可让同一条链重跑一遍自愈。
-- 只有精确命中（cache-hit 或 Release 资产名与本次 key 完全相同）才保留这两个戳；前缀回退或取到旧代会删除并触发约 26 分钟重建（ccache 会加速）。
-- 冻进去的 `.prepared` 戳文件名带 `PKG_FILES_MD5`，上游改源码后名字对不上、make 自然重建；target 侧戳完全不在缓存里，固件包每轮照常重编。
-- 恢复后必须做三件事（`scripts/pwrt-cache.sh prepare`），少一件等于白命中：`touch` 非 target 的 stamp、写 `tmp/.build`、`touch` 目录本身。
-- `dl` 源码包缓存（2~5 GB）单独一条，key 按周滚动 `ponwrt-dl-<源站 slug>-<分支>-<YYYYWW>`，在 `make download` 之后、编译之前保存。
-- 两种 host 模式不共用缓存（`HOST_MODE` 进前缀），混用会让 make 误判「已安装」并在编译期报一个对不上的错。
+## 构建缓存
+
+移植自 [VIKINGYFY/OpenWRT-CI](https://github.com/VIKINGYFY/OpenWRT-CI)，由 `scripts/pwrt-cache.sh` 统一实现 `key` / `prefix` / `prepare` / `freeze` / `rollover` / `pack` / `unpack` / `status`。
+
+缓存三个目录：`.ccache`、`staging_dir/host*`、`staging_dir/tool*`；`target-*` 不缓存，固件包每轮重编。工作流里 `USE_CCACHE=false`（可改），`dl` 源码包另有一条按周滚动的 `ponwrt-dl-<源站 slug>-<分支>-<YYYYWW>` 缓存，只在 `make download` 成功后、编译前保存。
+
+| 项 | 规则 |
+|---|---|
+| 前缀 | `ponwrt-<源站>-<分支>-<SoC>-<prebuilt\|source>` |
+| 完整 key | 前缀 + 上游 40 位提交号；`restore-keys` 用前缀 `-` 回退 |
+| 不入 key | 机型、`.config`、diy 脚本（只影响 target 侧） |
+
+恢复顺序 `actions/cache`（快、7 天无访问回收）→ Release `cache-backup` 资产（`.tzst`，超过 2 GiB 跳过）；保存时两条都写，备份失败只 warning。工具链刚编完会先存一份 `<key>-early`（`save-early`），防止后续 200 分钟编译超时把工具链全丢了；轮换时优先保留不带 `-early` 的正式 key。
+
+`prepare` 做四件事：还原 `build_dir` 的 host 戳、刷新非 target 的 stamp、写 `tmp/.build`、`touch` 目录本身。**精确命中**（`cache-hit=true`，或 Release 资产名去 `.tzst` 等于本次 key）才保留 tools / toolchain 的 compile 戳，前缀回退或旧代会删掉它们触发补编。`source` 模式还会把 `build_dir/host` 的 `.built` / `.configured` / `.prepared*` 只冻戳到 `staging_dir/host/.builddir-stamps/`（压缩后不到 10 KB），避免 golang / rust 每轮自举（实测 20~40 分钟、13~14 GB）；`prebuilt` 模式不冻，那里是指向 runner 的符号链接，重跑一遍更安全。
+
+`HOST_MODE` 进前缀，`prebuilt` 与 `source` 不共用缓存。旧代由主流程 / 预热末尾的 `cache-rollover` job 删除，`cache-clean.yml` 与 `cache-keepalive.yml` 负责日常清理和保活。
+
+## 固件发布与产物
+
+**单机型**（`build-ponwrt.yml`）：`DEVICE_NAME=ponwrt-<SoC>-<profile>-<host_mode>`，`RELEASE_TAG=<DEVICE_NAME>-<分支>`，固定 tag 滚动更新。只有 `scope=firmware` 且编译成功、固件目录非空才发布；`toolchain-only` 和空目录会跳过。
+
+- `FW_TS_NAME=true`：只给 `*-squashfs-sysupgrade*.itb` 加 `YYYY-MM-DD_HHMMSS(Shanghai)` 时间戳，同步改 `profiles.json` 的文件名与 sha256、重算 `sha256sums`（factory / ubi / manifest 保持原名）。带时间戳后同名覆盖失效，历史资产**不删除**，按时间戳取最新；发布说明里也是这么写的。
+- `upload_release=false` 只传 `OpenWrt_firmware_<DEVICE_NAME><FILE_DATE>` artifact；成功构建还会清理 7 天前的 workflow run、`keep_latest: 10` 清理同前缀旧 tag。
+
+**批量**（`Build-PonWrt-all.yml`）：每个机型独立编译、独立出 artifact（`fail-fast: false`），最终 `publish` job 聚合到固定 tag `ponwrt-batch-<分支>` 的**一个** Release——每机型一份完整目录 ZIP + 平铺的 sysupgrade 包，其余产物只在 ZIP 里；`prune_release=true`（默认）发布前清掉非白名单历史资产。另有 `OpenWrt_firmware_ALL_<run_id>` 总包（保留 14 天）。
 
 ## NPU 固件
 
-NPU 是 Airoha SoC 内置的 RISC-V 协处理器，host 侧驱动随内核编出，按固定名字找两个镜像：
+NPU 固件由 ponwrt 自带 `linux-firmware` 提供，不在本仓库，工作流也不生成。各机型在 `configs/<profile>.config` 第 14 节按硬件选包：
 
-| 镜像 | 路径 | 上限 |
-|---|---|---|
-| RV32 text+rodata | `/lib/firmware/airoha/en7581_npu_rv32.bin`（AN7583 为 `an7583_*`） | 2 MiB |
-| Data | `/lib/firmware/airoha/en7581_npu_data.bin` | 64 KiB |
+- 多数 AN7581 机型：`airoha-en7581-npu-firmware=y`；
+- WiFi 6（MT7916）机型：`airoha-en7581-mt7916-npu-firmware=y`；
+- AN4475-G2（WiFi 7 / MT7996）：`airoha-en7581-mt7996-npu-firmware=y`；
+- HM2004-DU 与 AN4475-G2 都把通用 `airoha-en7581-npu-firmware` 写成 `=n`，只留对应 WiFi offload 固件；AN4475 的 `CONFIG_FTTR_NPU=y` 依赖的就是 mt7996 那份。
 
-固件由 ponwrt 自带 `linux-firmware` 提供，在 `configs/<机型>.config` 中写入 `CONFIG_PACKAGE_airoha-en7581-npu-firmware=y` 即装进 rootfs。检查方式：
+排查时看内核日志与 `/lib/firmware/airoha/` 下的文件即可；固件缺失通常表现为驱动 deferred probe。
 
-```sh
-dmesg | grep -i npu          # probe 时打印 fw version
-ls -l /lib/firmware/airoha/  # 两个 bin 在位
-```
-
-缺文件或名字不符 → `-ENOENT` → 映射成 `-EPROBE_DEFER`（deferred probe pending 里能看到具体文件名）；超限 → `-E2BIG`。工作流不介入固件生成，要换就改这一行配置。
-
-## 加密加速
-
-| 开关 | 建议 | 典型场景 |
-|---|---|---|
-| `opt_arm64ce` | 改 `1` | IPSec / OpenVPN / TLS / dm-crypt，几乎总是开 |
-| `opt_chacha` | 改 `1` | Xray / sing-box / WireGuard |
-| `opt_eip93` | 保持 `0` | 仅大块 IPSec / 大文件 TLS 才有收益 |
-
-AN7581 与 AN7583 加密能力不同：
-
-- **AN7581**：`/proc/cpuinfo` 无 `aes`，`/proc/crypto` 只有 `aes-generic`，单核 AES-128-GCM 约 32 MB/s，只能走 NEON 位切片（`AES_ARM64_BS`）。
-- **AN7583**：有 `aes pmull sha1 sha2`，同测试约 548 MB/s，可走 Crypto Extensions。
-
-脚本读 `.config` 自动判断，无需手动切。
-
-> **EIP93 是陷阱**：AN7581 确实内置（`crypto@1e004000`），但实测 AES 要 ≥512 字节才快过软件，MD5/SHA1/SHA2 在所有尺寸下都是软件更快，代理流量开着只会更慢。
-
-验证命令：
-
-```sh
-grep -ao 'aes\|pmull\|sha1\|sha2' /proc/cpuinfo | sort -u   # AN7581 不会有 aes
-cat /proc/crypto | grep -E '^name|^driver|^priority'
-openssl speed -evp aes-128-gcm
-openssl speed -evp chacha20-poly1305
-```
-
-> `CONFIG_CRYPTO_*` 是内核编译符号，必须写进 `target/linux/airoha/an7581/config-<kver>`；写进顶层 `.config` 会被 target config 覆盖——看起来配上了，实际不生效。
-
-## 常见问题排查
+## 排错
 
 | 症状 | 先看哪里 |
 |---|---|
-| `defconfig` 失败 | 日志里 `make defconfig` 段尾部约 60 行 + `scripts/defconfig.sh` 的根因提示 |
-| 关键包「未启用，检查 feeds」 | 多数是上一步 defconfig 失败的连带；独立出现时查 `tmp/.packageinfo` |
-| `Failed to download` / 编译期报缺 crate | `make download` 三次失败会 error 退出，去那段输出搜 `ERROR:` |
-| 缓存「命中」却仍全量重编 | prepare 三件事是否都做了；`Build host go/rust from source` 的 warning |
-| 缓存永远 miss | `source` / `branch` / `soc` / `prebuilt_host` 四项是否与预热一致 |
-| Artifact 上传失败 | Artifact 存储配额（默认保留 90 天，几份固件就可能超） |
-| NPU 不绑定 | `dmesg \| grep -i npu`、`/lib/firmware/airoha/` 的文件名与大小 |
-| FTTR 编译失败 | 确认 `profile=h3c_hm2004-du`、`ADD_FTTR` 已开；公开仓库拉取失败时看网络与 `cargo` 离线补丁日志 |
+| `defconfig` 失败 | `scripts/defconfig.sh` 打印的尾部 60 行与 `WARNING:` 汇总；「关键包未启用」多数是它的连带 |
+| 机型 / 状态插件 / LED 插件报错 | `Validate configuration` 的诊断输出：`tmp/.packageinfo`、`tmp/.targetinfo`、`configs/<profile>.config` |
+| `make download` 失败 / 缺 crate | 该步骤连试 3 次会直接 error，搜 `ERROR:`；FTTR Rust 包再看 cargo 离线补丁日志 |
+| 编译失败 | Summary 的「真实错误行」+ `build-logs-*` artifact（14 天）；`ERROR: xxx failed to build` 是包装，真因在 `openwrt-logs/<子目录>/compile.txt` |
+| Rust `E0463: can't find crate for std` | `prepare-rust.sh` 报告：target triple、libc 判定、std 冒烟；失败会清 `.rust_installed` 退回源码自举 |
+| 缓存「命中」却全量重编 | `pwrt-cache.sh prepare` 四件事、`CACHE_EXACT` 判定、`Build host go/rust from source` 的 warning |
+| 缓存一直 miss | `source` / `branch` / `soc` / `prebuilt_host` 是否与预热一致；两种 host 模式不共用前缀 |
+| FTTR 包被剔除 | `tmp/.packageinfo` 里有没有 `openwrt-fttr` / `kmod-h3c-fmcs` / `kmod-fiberhome-fsl`；公开仓库拉取失败看网络，私有镜像用 `test-private-repo.yml` 验证凭证 |
+| Artifact 上传失败 | 仓库 Artifact 配额与保留期；构建日志 artifact 固定 14 天 |
 
 ## 已知限制
 
-- 只有 `scope=firmware` 且编译成功才发 Release；`toolchain-only` 不发，空固件目录会跳过。
-- Release tag 固定为 `<机型>-<分支>`，每次覆盖，因此每个机型只有一份固件，不是「保留最近 N 份」。
-- NPU 只在三层路由模式生效，纯 AP 桥接时整机吞吐会掉到 2000 Mbps 左右。
-- `repository_dispatch` 触发时所有 choice 输入为空，走各 env 的回退值。
+- `repository_dispatch` 触发时所有 choice 输入为空，走 `env` 回退值；`PRIVATE_REPO` 回退的是 `qwe-qaq/openwrt-fttr`，与手动默认值不同。
+- 单机型工作流的 `profile` choice 里没有 `all`；代码虽保留 `all` 分支，但本仓库没有 `configs/an7581.config` / `an7583.config`，直接走会因找不到配置失败。批量请用 `Build-PonWrt-all.yml`。
+- `AN4475-G2` 必须 `source=fork`；两份 FTTR 配置的平台 feature 必须二选一。
+- `USE_CCACHE` 默认 `false`，缓存路径里的 `.ccache` 多数时候是空目录；想开要在 workflow 里改 `env`，流程会自动补装 `tools/ccache` 并做兜底。
+- 单机型 Release 是滚动页且固件名带时间戳，同名新包会累积，需要手动清理或靠旧 tag 清理策略；批量流程有 `prune_release` 兜底。
+- XxEasyMesh 的 `xxeasymeshd` 是 7.4 MiB 预编译二进制，装不进小 flash 的机型就把 `ADD_XXEASYMESH` 和两份配置里的 `=y` 一起关掉。
+
+### 与旧描述不一致的地方
+
+- 旧 README 写「AN4475-G2 不启用 `ADD_FTTR`」：当前 `diy-part1.sh` 与 `configs/fiberhome_an4475-g2.config` 已接入 `kmod-fiberhome-fsl` + `openwrt-fttr` + `luci-app-fttr`，只是没有 H3C 的 FPGA 固件。
+- 旧 README 写「FTTR 依赖私有仓库、缺凭证退出」：代码默认指向公开仓库，先做匿名可见性探测，公开时零凭证；凭证链路只留给私有镜像，且 `private_repo=none` 可整体跳过。
+- 旧 README 写「四个工作流」「插件全部默认开启」「通用 config 是 `configs/an7581.config` / `an7583.config`」：实际是 6 个工作流、Fluent 三项默认 `false`、12 份按机型命名的 diffconfig。
 
 ## 致谢
 
 - [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt) — CI 模板
-- [pbs05/ponwrt](https://github.com/pbs05/ponwrt) — 默认源码
+- [pbs05/ponwrt](https://github.com/pbs05/ponwrt) / `qwe-qaq/ponwrt` — AN758x 源码
 - [VIKINGYFY/OpenWRT-CI](https://github.com/VIKINGYFY/OpenWRT-CI) — 滚动构建缓存方案
-- [LazuliKao/openwrt-fttr](https://github.com/LazuliKao/openwrt-fttr)、[LazuliKao/luci-app-fttr](https://github.com/LazuliKao/luci-app-fttr) — FTTR 全光组网后端与前端（开源）
+- [LazuliKao/openwrt-fttr](https://github.com/LazuliKao/openwrt-fttr)、[LazuliKao/luci-app-fttr](https://github.com/LazuliKao/luci-app-fttr) — FTTR 后端与前端
+- [Enceka/luci-app-airoha-npu](https://github.com/Enceka/luci-app-airoha-npu)、`qwe-qaq/luci-app` — Airoha 状态页与 LuCI 插件
+- XxEasyMesh 2.0.3 — 随仓库分发的 aarch64 预编译包
 
-本仓库仅供固件编译、学习和测试使用；刷机存在变砖风险，请确认设备型号、分区与备份后再操作。
+刷机有变砖风险，请先备份原厂 flash 与 PON / 校准数据。
