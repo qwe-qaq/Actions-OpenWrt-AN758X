@@ -50,7 +50,6 @@
 
 | Profile | 说明 |
 |---|---|
-| `nokia_xg-040g-mf` | Nokia XG-040G-MF |
 | `nokia_xg-040g-mf-ubi` | Nokia XG-040G-MF（UBI） |
 
 ### 特殊机型注意
