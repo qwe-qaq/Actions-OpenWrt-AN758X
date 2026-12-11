@@ -52,11 +52,6 @@
 |---|---|
 | `nokia_xg-040g-mf-ubi` | Nokia XG-040G-MF（UBI） |
 
-### 特殊机型注意
-
-- **`fiberhome_an4475-g2`**：板级 DTS 与 profile 位于 `qwe-qaq/ponwrt@master`，`source` 必须选择 **fork**。选上游 `pbs05/ponwrt` 会在 `Validate configuration` 阶段因机型符号不存在而失败。factory UBI 卷为 2 MiB（`AN4-2MiB` 容器）。该机使用 SoC 内置下行 PON，不启用 `ADD_FTTR`。
-- **`h3c_hm2004-du`**：FTTR 依赖的驱动 / 控制端 / FPGA 固件与 LuCI 前端均为**公开仓库**，构建时自动拉取，无需任何凭证，详见下文。
-
 ## 快速开始
 
 免费 runner 单次上限 6 小时（job 350 分钟），首次全量编译（工具链 + 内核 + 全包）大概率超时，建议按以下顺序跑：
