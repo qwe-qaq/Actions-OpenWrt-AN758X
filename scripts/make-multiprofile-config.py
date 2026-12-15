@@ -12,6 +12,7 @@ import re
 import sys
 from device_profiles import (PROFILES, CONFIG_SOURCES,
                              COMMON_SOFTWARE_PROFILES, PRIVATE_FTTR_PACKAGES)
+from package_policy import apply_profile, choices
 
 SETTING = re.compile(r'^(CONFIG_[A-Za-z0-9_\-]+)=(.*)$')
 UNSET = re.compile(r'^# (CONFIG_[A-Za-z0-9_\-]+) is not set(?:\s*#.*)?$')
@@ -111,6 +112,10 @@ def main():
         if profile in COMMON_SOFTWARE_PROFILES:
             sources[profile] = dict(common_packages)
 
+    for profile, cfg in sources.items():
+        # W1700K inherits software first, then gets its own hardware policy.
+        apply_profile(cfg, profile)
+
     extra_keys = {name: f'CONFIG_TARGET_DEVICE_PACKAGES_airoha_{args.soc}_DEVICE_{name}'
                   for name in names}
     # All non-package settings must agree whenever they are explicitly set.
@@ -167,13 +172,20 @@ def main():
                     additions[name].append(package_name)
         elif any(v == 'm' for v in options.values()):
             merged[key] = 'm'
-        # All-n symbols are omitted so OpenWrt can apply normal defaults.
+        elif any(key[len('CONFIG_PACKAGE_'):] in choices(name) for name in names):
+            # Preserve explicit exclusions, even when a feed defaults to y.
+            merged[key] = 'n'
 
     for name in names:
         original = sources[name].get(extra_keys[name], '""')
         if not (original.startswith('"') and original.endswith('"')):
             sys.exit(f'ERROR: malformed {extra_keys[name]}: {original!r}')
         tokens = original[1:-1].split()
+        for pkg, value in choices(name).items():
+            if value == 'n':
+                tokens = [t for t in tokens if t != pkg]
+                if '-' + pkg not in tokens:
+                    tokens.append('-' + pkg)
         for pkg in additions[name]:
             tokens = [tok for tok in tokens if tok != f'-{pkg}']
             if pkg not in tokens:

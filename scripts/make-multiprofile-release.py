@@ -46,18 +46,7 @@ def prepare(images, stage, soc, metadata, timestamp=None):
     body = [
         '这是一个平台固件包，内含多个设备！',
         '请注意选择与你的设备型号、闪存布局一致的固件！', '',
-        f'配置：{platform}（多机型）', '平台：airoha', f'子平台：{soc}',
         f'构建完成时间：{display_time}', '',
-        '登录地址：192.168.1.1', '登录密码：无（首次启动后请设置密码）',
-        '以上为全新刷写的默认设置；保留配置升级时沿用原设置。', '',
-        'WIFI名称：不适用（AN7583 无 Wi-Fi）' if soc == 'an7583' else
-        'WIFI名称：按机型及首次启动配置生成',
-        'WIFI密码：不适用' if soc == 'an7583' else 'WIFI密码：以设备实际配置为准', '',
-        '内核版本：' + (' / '.join(kernels) or '未从产物清单读取到'),
-        '插件列表（产物清单中 LuCI 应用和主题的并集，具体机型可能不同）：',
-        ' '.join(plugins) or '未从产物清单读取到', '',
-        'ONU 界面：' + ('清单包含 luci-app-onu' if 'luci-app-onu' in plugins else
-                         '产物清单未发现 luci-app-onu'), '',
         '仅包含 sysupgrade 升级镜像，不包含首次刷机或救砖镜像。',
     ]
     if soc == 'an7581':
