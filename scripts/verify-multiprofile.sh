@@ -12,3 +12,4 @@ for profile in "${profiles[@]}"; do
   grep -Fxq "$key" .config || { echo "Profile not selected: $profile ($key)" >&2; exit 1; }
 done
 echo "All ${#profiles[@]} profiles enabled for ${soc}"
+python3 "$script_dir/package_policy.py" --check

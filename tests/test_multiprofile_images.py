@@ -66,8 +66,10 @@ class MultiprofileImages(unittest.TestCase):
             key = 'CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_'
             self.assertEqual(cfg[key + ordinary], cfg[key + ordinary + '-usb-sfp'])
         for required in ('luci-app-openclash', 'luci-app-nikki', 'luci-app-momo',
-                         'kmod-usb-net-huawei-cdc-ncm', 'kmod-usb-wdm'):
+                         'luci-app-wolultra', 'luci-app-tailscale'):
             self.assertEqual(cfg['CONFIG_PACKAGE_' + required], 'y')
+        self.assertEqual(cfg['CONFIG_PACKAGE_kmod-usb-net-huawei-cdc-ncm'], 'm')
+        self.assertEqual(cfg['CONFIG_PACKAGE_kmod-usb-wdm'], 'm')
         self.assertEqual(cfg['CONFIG_TARGET_PER_DEVICE_ROOTFS'], 'y')
         extras = '\n'.join(v for k, v in cfg.items() if k.startswith('CONFIG_TARGET_DEVICE_PACKAGES_'))
         for private in PRIVATE_FTTR_PACKAGES:

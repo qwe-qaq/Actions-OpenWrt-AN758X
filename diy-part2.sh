@@ -233,4 +233,5 @@ fi
 # 而加密只是可选增强。
 [ -f scripts/diy-part2-crypto.sh ] && . ./scripts/diy-part2-crypto.sh || true
 
+python3 "${GITHUB_WORKSPACE:?}/scripts/package_policy.py"
 echo "🎉 diy-part2.sh 执行完毕 (author=$FW_AUTHOR)"

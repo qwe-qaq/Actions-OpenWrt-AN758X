@@ -1871,7 +1871,11 @@ jobs:
           RELEASE_TAG=$(echo "${DEVICE_NAME}-${REPO_BRANCH}" | sed 's/[^a-zA-Z0-9._-]/-/g')
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
-          touch release.txt
+          python3 "$GITHUB_WORKSPACE/scripts/release-build-info.py" \
+            --source "$BUILD_ROOT/openwrt" \
+            --images "$BUILD_ROOT/openwrt/bin/targets/airoha/$SOC" \
+            --soc "$SOC" --label "AIROHA-${SOC^^} / $PROFILE" --branch "$REPO_BRANCH" \
+            --output release.txt
           # 说明里的时间由文件名反推，两处永远同一秒
           if [ -n "${FW_TS:-}" ]; then
             BUILD_TIME=$(printf '%s' "$FW_TS" | sed -E \
