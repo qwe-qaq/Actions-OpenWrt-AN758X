@@ -17,7 +17,8 @@ class SyncContractTests(unittest.TestCase):
                 cfg=parser.parse(path)
                 for pkg in ('luci-app-openclash','luci-app-nikki','luci-app-momo',
                             'luci-app-onu','airoha-pond','airoha-ponctl',
-                            'luci-app-wolultra','luci-app-tailscale'):
+                            'kmod-usb-net','kmod-usb-net-rndis','kmod-usb-net-cdc-ether',
+                            'kmod-usb-net-cdc-ncm','kmod-usb-net-huawei-cdc-ncm','kmod-usb-wdm'):
                     self.assertEqual(cfg.get('CONFIG_PACKAGE_'+pkg),'y',pkg)
                 for pkg in ('luci-app-pon','luci-app-iptv'):
                     self.assertEqual(cfg.get('CONFIG_PACKAGE_'+pkg),'n',pkg)

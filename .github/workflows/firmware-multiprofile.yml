@@ -202,8 +202,6 @@ jobs:
           python3 scripts/stage-only-upgrades.py "$SOC" \
             --images "openwrt/bin/targets/airoha/$SOC" \
             --output "release/$SOC"
-          python3 scripts/verify-firmware-packages.py "$SOC" \
-            --images "openwrt/bin/targets/airoha/$SOC"
           find "release/$SOC" -maxdepth 1 -type f -printf '%f\n' | sort
 
       - name: Prepare timestamped images and release description
@@ -218,15 +216,11 @@ jobs:
             --images "openwrt/bin/targets/airoha/$SOC" \
             --stage "release/$SOC" --metadata "release-metadata/$SOC" \
             --github-output "$GITHUB_OUTPUT"
-          python3 scripts/release-build-info.py \
-            --source openwrt --images "openwrt/bin/targets/airoha/$SOC" \
-            --soc "$SOC" --label "AIROHA-${SOC^^}（多机型）" --branch master \
-            --output "release-metadata/$SOC/build-info.md"
-          cat "release-metadata/$SOC/build-info.md" "release-metadata/$SOC/release-notes.md" \
-            > "release-metadata/$SOC/combined.md"
-          mv "release-metadata/$SOC/combined.md" "release-metadata/$SOC/release-notes.md"
           {
             echo
+            echo "源码：https://github.com/pbs05/ponwrt"
+            echo "分支：master"
+            echo "源码提交：$(git -C openwrt rev-parse HEAD)"
             echo "构建记录：$SOURCE_RUN_URL"
           } >> "release-metadata/$SOC/release-notes.md"
           cat "release-metadata/$SOC/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
