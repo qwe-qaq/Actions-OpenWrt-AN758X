@@ -2,6 +2,8 @@
 
 全机型加入 `luci-app-wolultra`（VIKINGYFY/packages 固定提交）和
 `luci-app-tailscale`（asvow 固定提交，本体使用 feeds 的 tailscale）。
+按 asvow 上游说明，移除后端 Makefile 重复安装的 init/config 条目，
+由 LuCI 插件提供匹配的服务及配置，避免 APK 文件归属冲突。
 移除 HomeProxy 与 Squishy Bird；按包名排除游戏，同时从构建索引识别其标题，
 防止 feeds 将同一游戏改名后继续默认安装。不会按 bird 关键字删除 BIRD 路由协议组件。
 
