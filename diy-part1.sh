@@ -12,6 +12,9 @@ PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"
 # Required packages are fetched before prepare-tmpinfo.
 bash "$GITHUB_WORKSPACE/scripts/fetch-required-packages.sh" || exit 1
+# 本 CI 仓库根目录（脚本随 checkout 一起下来，workflow 用绝对路径调用）
+# 预编译 / 本地维护的包放在 packages/ 下，由下面 ADD_XXEASYMESH 那段拷进 package/custom。
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ---------------------------------------------------------
 # 插件开关
 # ⚠ 关掉某个开关，defconfig 会把 config 里对应的 =y 静默剔除 —— 两处必须一起改。
@@ -20,8 +23,8 @@ bash "$GITHUB_WORKSPACE/scripts/fetch-required-packages.sh" || exit 1
 #   故只拷 luci 前端，本体一律用 feeds 的。
 # 温度不走插件：autocore 的 /sbin/tempinfo 提供（见 files/sbin/tempinfo）
 # ---------------------------------------------------------
-ADD_AIROHA_NPU=true    # luci-app-airoha-npu：Airoha SoC 状态页（NPU/CPU/Frame Engine/PPE）
-ADD_FLUENT=true        # luci-theme-fluent：Fluent 2 风格主题
+ADD_AIROHA_NPU=true # luci-app-airoha-npu：Airoha SoC 状态页（NPU/CPU/Frame Engine/PPE）
+ADD_FLUENT=false        # luci-theme-fluent：Fluent 2 风格主题
 ADD_FLUENT_LITE=false  # luci-theme-fluent-lite：轻量版（与 fluent 互斥，二选一）
 ADD_FLUENT_DASH=false  # luci-mod-fluentdashboard：可选状态概览卡片
 ADD_PASSWALL=false      # luci-app-passwall（只用 feeds 的依赖包）
@@ -41,8 +44,14 @@ ADD_LUCI_APP=true       # qwe-qaq/luci-app 仓库（monorepo）
                         #   ├─ luci-app-natmode     NAT 类型三选一（网络 → NAT 类型）
                         #   ├─ luci-app-pon-status  PON 光模块卡片（概览页「系统」下一格）
                         #   ├─ luci-app-igmpproxy    IGMP Proxy 组播代理 Web 界面
-                        #   └─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
-                        #      ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+                        #   ├─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
+                        #   │  ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+                        #   └─ luci-app-fttr-bootsel 开机选 FTTR 开/关（系统 → fttr状态）
+                        #      ★仅 h3c_hm2004-du 的 config =y：改写 U-Boot env 切 FIT 配置
+ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界面
+                        #   源是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
+                        #   （不走 git clone：上游只发 tar.gz，没有源码仓）
+                        #   ⚠ 二进制 7.4 MiB，rootfs 会实打实变大，机型上装不下就关掉
 # 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉仓库」时 workflow 注入 ADD_FTTR=false
 : "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
 : "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
@@ -76,17 +85,18 @@ clone() {  # clone <url> <dir> [branch]
   return 1
 }
 # =========================================================
-# qwe-qaq/luci-app —— monorepo，四个 LuCI 插件：
-#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy / luci-app-ledpanel
+# qwe-qaq/luci-app —— monorepo，五个 LuCI 插件：
+#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy /
+#   luci-app-ledpanel / luci-app-fttr-bootsel
 # =========================================================
 if [ "$ADD_LUCI_APP" = "true" ]; then
   LUCI_APP_URL="https://github.com/qwe-qaq/luci-app"
   LUCI_APP_TMP="$(mktemp -d)/luci-app"
   if ! clone "$LUCI_APP_URL" "$LUCI_APP_TMP" main; then
-    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel 会被 defconfig 剔除"
+    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel / fttr-bootsel 会被 defconfig 剔除"
     exit 1
   fi
-  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel; do
+  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel luci-app-fttr-bootsel; do
     if [ ! -f "$LUCI_APP_TMP/$p/Makefile" ]; then
       echo "::error::$LUCI_APP_TMP/$p/Makefile 不存在，包无法被索引"
       exit 1
@@ -106,6 +116,34 @@ if [ "$ADD_LUCI_APP" = "true" ]; then
     echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
   done
   rm -rf "$LUCI_APP_TMP"
+fi
+
+# =========================================================
+# XxEasyMesh —— 预编译 aarch64 包（守护进程 + LuCI 界面）
+#
+# 上游只发 xxeasymesh-<ver>-aarch64.tar.gz，没有源码仓，所以这里不 clone：
+# 解包后的内容随本仓库走（packages/xxeasymesh、packages/luci-app-xxeasymesh），
+# 整目录拷进 package/custom。目录名即包名（luci.mk 用 $(notdir $(CURDIR))），不能改名。
+# 对应 configs/*.config 里的 CONFIG_PACKAGE_xxeasymesh / luci-app-xxeasymesh =y。
+# =========================================================
+if [ "$ADD_XXEASYMESH" = "true" ]; then
+  for p in xxeasymesh luci-app-xxeasymesh; do
+    SRC="$REPO_DIR/packages/$p"
+    if [ ! -f "$SRC/Makefile" ]; then
+      echo "::error::$SRC/Makefile 不存在（仓库里没带 packages/$p？）"
+      exit 1
+    fi
+    rm -rf "$PKG_DIR/$p"
+    cp -a "$SRC" "$PKG_DIR/$p"
+    echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
+  done
+
+  # 预编译二进制是本包唯一的实体产物，缺了就是空壳包 —— 早点报错，别等镜像组装
+  if [ ! -f "$PKG_DIR/xxeasymesh/src/xxeasymeshd" ]; then
+    echo "::error::packages/xxeasymesh/src/xxeasymeshd 缺失，XxEasyMesh 装不进固件"
+    exit 1
+  fi
+  echo "   xxeasymeshd: $(du -h "$PKG_DIR/xxeasymesh/src/xxeasymeshd" | cut -f1)"
 fi
 
 # =========================================================
@@ -238,36 +276,37 @@ if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && \
   rm -rf "$FTTR_TMP"
 fi
 
-
 # --- Airoha SoC 状态页（NPU 卸载 / CPU 频率 / Frame Engine / PPE 流表）---
 # 目录名决定包名（luci.mk: PKG_NAME ?= $(notdir ${CURDIR})），必须是
-# luci-app-airoha-npu，否则 config 里的符号对不上。
-# 源 luanmuc/luci-app-airoha-npu：自带 zh_Hans 翻译，无「根目录+同名子目录」坏结构。
+# luci-app-airoha-npu，否则 config 里的 CONFIG_PACKAGE_ 符号对不上。
+# 源 Enceka/luci-app-airoha-npu v1.4.0（独立维护，自带 zh_Hans / es 翻译，
+# po 主名已是 airoha-npu.po；根目录直接是包结构，无「根目录+同名子目录」坏结构）。
 if [ "$ADD_AIROHA_NPU" = "true" ]; then
-  if ! clone https://github.com/luanmuc/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" main; then
-    echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
-    exit 1
-  fi
-  # 包名校验：Makefile 必须存在，否则 buildroot 扫不到这个包
-  if [ ! -f "$PKG_DIR/luci-app-airoha-npu/Makefile" ]; then
-    echo "::error::$PKG_DIR/luci-app-airoha-npu/Makefile 不存在，包无法被索引"
-    exit 1
-  fi
-  echo "   版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-airoha-npu/Makefile" 2>/dev/null)"
-  # po 必须改名 airoha-npu.po：luci.mk 按 po 主名生成 lmo，运行时按
-  # LUCI_BASENAME(=airoha-npu) 查找，不改名则中文不生效。
-  PODIR="$PKG_DIR/luci-app-airoha-npu/po"
-  if [ -f "$PODIR/zh_Hans/luci-app-airoha-npu.po" ]; then
-    # 确保 Language 头是 zh_Hans（上游头部缺该字段时 po2lmo 可能识别异常）
-    grep -q '^"Language:' "$PODIR/zh_Hans/luci-app-airoha-npu.po" || \
-      sed -i 's/^msgstr ""$/msgstr ""\n"Language: zh_Hans\\n"/' "$PODIR/zh_Hans/luci-app-airoha-npu.po"
-    mv "$PODIR/zh_Hans/luci-app-airoha-npu.po" "$PODIR/zh_Hans/airoha-npu.po"
-    echo "✅ po 改名: luci-app-airoha-npu.po -> airoha-npu.po（luci.mk 按 LUCI_BASENAME 查找）"
-  fi
-  if [ -f "$PODIR/es/luci-app-airoha-npu.po" ]; then
-    mv "$PODIR/es/luci-app-airoha-npu.po" "$PODIR/es/airoha-npu.po"
-  fi
-  echo "   po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
+ if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" feature/qdma-cma-pool; then
+ echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
+ exit 1
+ fi
+ if [ ! -f "$PKG_DIR/luci-app-airoha-npu/Makefile" ]; then
+ echo "::error::$PKG_DIR/luci-app-airoha-npu/Makefile 不存在，包无法被索引"
+ exit 1
+ fi
+ echo " 版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-airoha-npu/Makefile" 2>/dev/null)"
+
+ # luci.mk 按 LUCI_BASENAME(=airoha-npu) 找 lmo，主名必须是 airoha-npu.po。
+ # v1.4.0 已自带正确名字；这里只兼容上游旧版，并做存在性校验。
+ PODIR="$PKG_DIR/luci-app-airoha-npu/po"
+ for lang in zh_Hans es; do
+   [ -d "$PODIR/$lang" ] || continue
+   if [ -f "$PODIR/$lang/luci-app-airoha-npu.po" ] && \
+      [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     mv "$PODIR/$lang/luci-app-airoha-npu.po" "$PODIR/$lang/airoha-npu.po"
+     echo "✅ po 改名($lang): luci-app-airoha-npu.po -> airoha-npu.po"
+   fi
+   if [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     echo "::warning::$lang 缺 airoha-npu.po，该语言翻译不会生效"
+   fi
+ done
+ echo " po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
 fi
 
 # --- passwall ---
@@ -574,6 +613,12 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_AIROHA_NPU" = "true" ] && REQUIRED="$REQUIRED luci-app-airoha-npu"
   if [ "$ADD_LUCI_APP" = "true" ]; then
     REQUIRED="$REQUIRED luci-app-natmode luci-app-pon-status luci-app-igmpproxy"
+    # fttr-bootsel 只在 HM2004-DU 的 config 里 =y（切 FIT 配置依赖 pbs05 U-Boot
+    # 的 boot_production + 双配置 itb），别的机型不装，故按 PROFILE 收口，
+    # 免得它们因这个包没进索引而误报失败。HM2004 上缺了就是没有「系统 → fttr状态」。
+    if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+      REQUIRED="$REQUIRED luci-app-fttr-bootsel"
+    fi
   fi
 
   # 与 configs/*.config 里 =y 的包一一对应；没进索引的会被 defconfig 静默剔除。
@@ -653,6 +698,41 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
 else
   echo "未启用任何第三方插件"
 fi
+
+# =========================================================
+# 内核 config 补洞：Kconfig 里有、target 的 config-6.x 里没有的符号
+#
+# 症状（run 438，2026-12-07）：内核编到一半被交互式提问打断
+#   * Restart config...
+#         Airoha WED support (NET_AIROHA_SOC_WED) [N/y/?] (NEW)
+#   Error in reading or end of file.
+# 随后 subdir.mk 只打一行 `ERROR: target/linux failed to build.`，world 中断。
+# 因为 world 的顺序是 target/compile → package/compile → package/install
+# → target/install，内核这步一挂，包阶段根本没开始，rootfs 也就不存在，
+# 后面 initramfs / mksquashfs 报 "Cannot open root-airoha" 全是下游症状。
+# 同一棵树重跑有时又能过（conf 读到 EOF 后退化成默认值继续编），但 .config
+# 一变就触发内核全量重编（20 分钟起步），纯属随机税。
+#
+# ⚠ 只能写进 target 的 config-6.x：CONFIG_KERNEL_xxx 不是 Kconfig 符号，
+#   写进 .config 会被 make defconfig 丢掉。
+# ⚠ 本文件是 an7581/an7583/en7523 三个子目标一起扫，漏哪个都会犯同样的病。
+# =========================================================
+KERNEL_CONFIG_FIX="
+# CONFIG_NET_AIROHA_SOC_WED is not set
+"
+for kconf in target/linux/airoha/*/config-6.*; do
+  [ -f "$kconf" ] || continue
+  while IFS= read -r kline; do
+    [ -n "$kline" ] || continue
+    ksym=$(printf '%s' "$kline" | sed -E 's/^#?[[:space:]]*CONFIG_([A-Za-z0-9_]+).*/\1/')
+    if grep -qE "^(# )?CONFIG_${ksym}([= ]|$)" "$kconf"; then
+      continue
+    fi
+    printf '%s\n' "$kline" >> "$kconf"
+    echo "✅ $kconf 补 $ksym（Kconfig 里是 NEW，不补就会在 CI 里被 conf 追问）"
+  done <<< "$KERNEL_CONFIG_FIX"
+done
+
 echo "🎉 diy-part1.sh 执行完毕"
 
 # >>> WED-INJECT-BEGIN >>>

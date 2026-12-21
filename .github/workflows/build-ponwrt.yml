@@ -157,9 +157,7 @@ on:
           - znxt_zn504xg-d
           - znxt_zn515xg-d
           - h3c_hm2004-du
-          - nokia_xg-040g-mf
           - nokia_xg-040g-mf-ubi
-          - all
       opt_arm64ce:
         description: 'arm64 汇编加密实现（AN7581 走 NEON 位切片 / AN7583 走 CE，按 SoC 自动选）'
         required: false
@@ -375,6 +373,11 @@ jobs:
             libssl-dev libelf-dev bc flex bison python3 python3-distutils \
             xz-utils tar unzip zip zstd dos2unix ccache gettext \
             rsync file wget curl git subversion 2>/dev/null || true
+
+          # MT7916 NPU 固件 TDMA_RETRY_DEDUP：tdma_retry.py 需裸机 RV32 GCC 编译过滤 trampoline
+          sudo -E apt-get -yqq install gcc-riscv64-unknown-elf 2>/dev/null || \
+            echo "::warning::gcc-riscv64-unknown-elf 未安装，TDMA_RETRY_DEDUP 固件包会编译失败"
+          riscv64-unknown-elf-gcc --version 2>/dev/null | head -1 || true
 
           # 优先用入仓脚本，避免 curl|bash 的供应链风险
           if [ -x "$GITHUB_WORKSPACE/scripts/init_build_environment.sh" ]; then
@@ -955,12 +958,37 @@ jobs:
               echo "  2) targetinfo 里的 profile 列表:"
               grep '^Target-Profile: ' "$TI" | sed 's/^/     /' | head -20
             else
+              # DEVICE_PACKAGES 允许「继承模板加包、机型再 -pkg 减包」，负项优先级更高。
+              # 先收集所有减项：校验正项时把已被抵消的排除，否则会把上游有意的
+              # 减包（如 nokia_xg-040g-tf-ubi 的 -kmod-regulator-userspace-consumer）
+              # 误判成「包没被选中」而 exit 1。减项也要剥掉 :variant 后缀。
+              REMOVED=" "
+              for p in $DEVPKGS; do
+                case "$p" in
+                  -*) rp="${p#-}"; rp="${rp%%:*}"; REMOVED="$REMOVED $rp " ;;
+                esac
+              done
+
               MISS_DEV=""
               MOD_ONLY=""
+              SKIP_REMOVED=""
               CHK=0
               for p in $DEVPKGS; do
                 case "$p" in -*) continue ;; esac      # DEVICE_PACKAGES 里的 -pkg 是移除项
                 p=${p%%:*}                              # 去掉 pkg:variant 的变体后缀
+                case "$p" in "~"*) p="${p#\~}" ;; esac  # ~pkg = 只编不装，仍需包被编出来
+                # 被 -pkg 抵消：上游本就不把它装进 rootfs，不算漏选。
+                # 只做软提示：包没编出来时，apk 删除不存在的包仍可能在组装阶段失败。
+                case "$REMOVED" in
+                  *" $p "*)
+                    SKIP_REMOVED="$SKIP_REMOVED $p"
+                    if ! grep -qx "CONFIG_PACKAGE_${p}=y" .config && \
+                       ! grep -qx "CONFIG_PACKAGE_${p}=m" .config; then
+                      echo "::warning::$p 被 -pkg 减掉且未编出；若 apk 组装时报删除不存在的包，在 configs/${PROFILE}.config 补 CONFIG_PACKAGE_${p}=y"
+                    fi
+                    continue
+                    ;;
+                esac
                 CHK=$(( CHK + 1 ))
                 # =y 与 =m 都算「会编出来」；符号整个不存在才致命
                 if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then
@@ -972,6 +1000,10 @@ jobs:
                 fi
               done
 
+              if [ -n "$SKIP_REMOVED" ]; then
+                echo "ℹ 以下包被 DEVICE_PACKAGES 的 -pkg 减掉，未计入闭环校验:$SKIP_REMOVED"
+              fi
+
               if [ -n "$MOD_ONLY" ]; then
                 echo "::warning::以下包是 =m（只编包不默认安装，靠 DEVICE_PACKAGES 显式 apk add）:$MOD_ONLY"
               fi
@@ -982,8 +1014,8 @@ jobs:
                 echo "--- 逐个诊断 ---"
                 for p in $MISS_DEV; do
                   echo "▸ ${p}"
-                  echo "    元数据记录: $(grep -c "^Package: ${p}\$" tmp/.packageinfo 2>/dev/null || echo 0) 条"
-                  echo "    配置符号:   $(grep -c "^[[:space:]]*config PACKAGE_${p}\$" tmp/.config-package.in 2>/dev/null || echo 0) 条"
+                  echo "    元数据记录: $(grep -c "^Package: ${p}\$" tmp/.packageinfo 2>/dev/null || true) 条"
+                  echo "    配置符号:   $(grep -c "^[[:space:]]*config PACKAGE_${p}\$" tmp/.config-package.in 2>/dev/null || true) 条"
                   echo "    在 .config: $(grep -E "^(# )?CONFIG_PACKAGE_${p}[= ]" .config 2>/dev/null | head -1 | sed 's/^ *//' || echo 无)"
                   echo "    image 引用: $(grep -rn "${p}" target/linux/airoha/image/*.mk 2>/dev/null | head -2 | sed 's/^ *//' || echo 无)"
                   # 二次失败时直接看符号的 depends / select 与上游依赖是否被剔除
@@ -1441,8 +1473,16 @@ jobs:
             # subdir.mk 把真错误折叠成 `ERROR: <子目录> failed to build.`。
             # 整棵树 -j1 / -j1 V=s 重试两遍对确定性编译错误毫无帮助，却要再烧
             # 几十分钟。直接从这行取出出错的子目录，只重跑它（V=s，几秒）。
-            FAILED_SUB=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
-              | tail -1 | sed 's/^ERROR: //; s/ failed to build$//' || true)
+            # 并行 -jN 下多个子目录会同时失败，最后打印的往往是下游的
+            # target/linux；真因通常是最早那条（package/install / package/xxx）。
+            # 取首条用于定位，同时把全部列出来，避免把下游症状当成根因。
+            FAILED_SUBS=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
+              | sed 's/^ERROR: //; s/ failed to build$//' | awk '!seen[$0]++' || true)
+            if [ -n "$FAILED_SUBS" ]; then
+              echo "所有失败子目录（按出现顺序）:"
+              printf '  %s\n' "$FAILED_SUBS"
+            fi
+            FAILED_SUB=$(printf '%s\n' "$FAILED_SUBS" | grep -v '^$' | head -1 || true)
             case "$FAILED_SUB" in
               target/linux) VERBOSE_TARGET="target/linux/install" ;;
               package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
@@ -1468,15 +1508,79 @@ jobs:
           if [ "$OK" -ne 1 ]; then
             cp -f "$LOGDIR/build.log" "$LOGDIR/failure.log" 2>/dev/null || true
 
+            # -jN 非 verbose 时 build.log 里只有一行
+            #   ERROR: target/linux failed to build.
+            # 每个子目录的完整输出被 tee 到 openwrt/logs/（rules.mk 的
+            # BUILD_LOG_DIR，CONFIG_BUILD_LOG 默认开），失败还会写 error.txt。
+            # 真错在那里，不带走就只能靠猜。
+            FIRST_FAIL=$(printf '%s\n' "${FAILED_SUBS:-}" | grep -v '^$' | head -1 || true)
+            WLOGS="$BUILD_ROOT/openwrt/logs"
+            if [ -d "$WLOGS" ]; then
+              WLOG_DEST="$LOGDIR/openwrt-logs"
+              mkdir -p "$WLOG_DEST" 2>/dev/null || true
+              while IFS= read -r wf; do
+                [ -n "$wf" ] || continue
+                wrel="${wf#"$WLOGS"/}"
+                mkdir -p "$WLOG_DEST/$(dirname "$wrel")" 2>/dev/null || true
+                cp -f "$wf" "$WLOG_DEST/$wrel" 2>/dev/null || true
+              done <<< "$(find "$WLOGS" -name error.txt -type f 2>/dev/null || true)"
+              # 首个失败子目录的 compile.txt 才是完整上下文；其余子目录太大，不带
+              if [ -n "$FIRST_FAIL" ] && [ -d "$WLOGS/$FIRST_FAIL" ]; then
+                mkdir -p "$WLOG_DEST/$FIRST_FAIL" 2>/dev/null || true
+                cp -f "$WLOGS/$FIRST_FAIL/"*.txt "$WLOG_DEST/$FIRST_FAIL/" 2>/dev/null || true
+              fi
+              echo "已收集 OpenWrt 子目录日志（首个失败子目录: ${FIRST_FAIL:-未知}）:"
+              find "$WLOG_DEST" -type f -printf '  %p (%s B)\n' 2>/dev/null | head -20 || true
+            fi
+
             echo "::group::失败定位 —— 真实错误行"
-            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found" \
-              "$LOGDIR/build.log" | tail -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最早 40 条错误行（真因常在这里，别只翻末尾）----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | head -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最后 40 条错误行 ----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | tail -40 || true
             echo "---- 最后 40 行 ----"
             tail -40 "$LOGDIR/build.log" || true
             echo "::endgroup::"
 
+            # rootfs 由 package/install 生成。world 的顺序是
+            #   target/compile → package/compile → package/install → target/install
+            # 内核那步挂了的话包阶段根本没开始，rootfs 当然不存在 —— 这时
+            # "Cannot open root-airoha" / "Cannot stat source directory" 只是
+            # initramfs / squashfs 的下游报错，补跑 package/install 毫无意义。
+            ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+            PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+            if [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+              echo "::error::rootfs/bin-packages 缺失：rootfs=${ROOTDIR:-无} / bin/packages=${PKG_OUT:-无}"
+              if [ "$FIRST_FAIL" = "target/linux" ]; then
+                echo "::error::首个失败子目录是 target/linux（内核）—— 包阶段没开始，"
+                echo "::error::rootfs 缺失是下游症状，别被 'Cannot open root-airoha' 带偏，"
+                echo "::error::也别去补跑 package/install。真错看下面的 install.log / openwrt-logs。"
+              else
+                echo "::group::补跑 package/compile + package/install（建 rootfs，取首错）"
+                # ⚠ package/install 不依赖 package/compile；host 端 apk 由
+                #   package/system/apk/host/compile 产出（属 package/compile），
+                #   所以单独 make package/install 必报
+                #   staging_dir/host/bin/apk: No such file or directory —— 那是假错误。
+                make -j1 V=s package/compile package/install > "$LOGDIR/package-install.log" 2>&1 || true
+                grep -nE -B2 -A20 "ERROR|error:|\*\*\* |unable to select|no such package|Collected errors|apk " \
+                  "$LOGDIR/package-install.log" | head -150 || true
+                echo "---- package-install.log 末尾 60 行 ----"
+                tail -60 "$LOGDIR/package-install.log" || true
+                echo "::endgroup::"
+                ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+                PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+                if [ -d "$ROOTDIR" ]; then
+                  echo "✅ package/install 补跑后 rootfs 已建立: $ROOTDIR"
+                else
+                  echo "::error::package/install 补跑后 rootfs 仍未建立 —— 按上面的首错修"
+                fi
+              fi
+            fi
+
             if grep -qE "target/linux.*failed to build" "$LOGDIR/build.log"; then
-              echo "::group::单独重跑 target/linux install（这一层才是真错误）"
+              echo "::group::单独重跑 target/linux install（下游层；若报 root-airoha 缺失，真因见上面的 package-install.log）"
               # ⚠ 不能写 `make -C target/linux install`：TOPDIR/INCLUDE_DIR 由父 make
               # 传下去，单独调用会把 include 拼成 /default-packages.mk（假错误）。
               make -j1 V=s target/linux/install > "$LOGDIR/install.log" 2>&1 || true
@@ -1498,6 +1602,17 @@ jobs:
               ' tmp/.targetinfo 2>/dev/null)
               if [ -z "$DEVPKGS" ]; then
                 echo "tmp/.targetinfo 里没有 DEVICE_${PROFILE} 的包列表（元数据没生成？）"
+              elif [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+                # 包阶段整体没跑完时，对账必然全红（N 个包一起"没 .apk"），
+                # 那不是「各自 KCONFIG 没开」，别把排查方向指错。
+                echo "::error::包阶段整体没有产出（rootfs / bin/packages 缺失），逐包对账无意义。"
+                if [ "$FIRST_FAIL" = "target/linux" ]; then
+                  echo "::error::首个失败子目录是 target/linux（内核），包阶段尚未开始 —— 先修内核再谈缺包。"
+                else
+                  echo "::error::这不是 N 个包各自 KCONFIG 没开；先看 package-install.log 的首错。"
+                  echo "::error::最常见：apk 组装 rootfs 时删除一个未编出的包（DEVICE_PACKAGES 的 -pkg 减项），"
+                  echo "::error::        在 configs/${PROFILE}.config 补 CONFIG_PACKAGE_<包>=y 让包编出来即可。"
+                fi
               else
                 MISSING=""; N=0
                 for p in $DEVPKGS; do
@@ -1621,8 +1736,22 @@ jobs:
 
           # 注解：run 页面首屏就能看到，不用登录、不用下载 artifact。
           # 单步最多 10 条 error 注解，这里只发 4 条，多的会被 GitHub 丢掉。
+          # build.log 在 -jN 下只剩一行 "ERROR: target/linux failed to build."，
+          # 真错在 openwrt-logs/<subdir>/compile.txt（编译步骤失败时已收集）。
+          KLOG=$(find "$GITHUB_WORKSPACE/build-logs/openwrt-logs" -name 'compile.txt' -size +0c -print 2>/dev/null | head -1 || true)
           ERRS=$(grep -nE '(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big' \
                    "$LOG" | tail -20 | tr -d '\r' || true)
+          if [ -n "${KLOG:-}" ] && [ -f "$KLOG" ]; then
+            # 先抓「一眼就是根因」的特征行（kconfig EOF / OOM / 缺文件），
+            # 再补最后几条通用 error —— 只取末尾会被 *** Error 1 这类包装行占满。
+            KROOT=$(grep -nE '(Error in reading or end of file|Restart config|No space left on device|Killed|Cannot open .*root-|undefined reference to)' \
+                      "$KLOG" | head -3 | tr -d '\r' || true)
+            KGENERIC=$(grep -nE '(error:|Error [0-9]+|\*\*\* )' "$KLOG" | tail -3 | tr -d '\r' || true)
+            if [ -n "$KROOT$KGENERIC" ]; then
+              # KROOT 放最后：注解只保留末尾 4 条，先让根因特征行活下来
+              ERRS=$(printf '%s\n%s\n%s' "$ERRS" "$KGENERIC" "$KROOT")
+            fi
+          fi
           if [ -n "$ERRS" ]; then
             # 只发最后 4 条：越靠后越接近根因，前面的多半是包装层
             while IFS= read -r l; do
@@ -1652,6 +1781,20 @@ jobs:
             echo '```text'
             tail -40 "$LOG" | tr -d '\r'
             echo '```'
+            if [ -n "${KROOT:-}" ]; then
+              echo ""
+              echo "### 子目录日志里的关键行（kconfig 追问 / OOM / 缺文件）"
+              echo '```text'
+              printf '%s\n' "$KROOT"
+              echo '```'
+            fi
+            if [ -n "${KLOG:-}" ] && [ -f "${KLOG:-}" ]; then
+              echo ""
+              echo "### 子目录编译日志末尾 40 行 —— 真错通常在这里"
+              echo '```text'
+              tail -40 "$KLOG" | tr -d '\r'
+              echo '```'
+            fi
             if [ -f "$GITHUB_WORKSPACE/build-logs/install.log" ]; then
               echo ""
               echo "### install.log（target/linux 单独重跑）末尾 60 行"
@@ -1924,6 +2067,7 @@ jobs:
           files: |
             ${{ env.FIRMWARE }}/*.bin
             ${{ env.FIRMWARE }}/*.ubi
+            ${{ env.FIRMWARE }}/*.fip
             ${{ env.FIRMWARE }}/*.img
             ${{ env.FIRMWARE }}/*.img.gz
             ${{ env.FIRMWARE }}/*.itb

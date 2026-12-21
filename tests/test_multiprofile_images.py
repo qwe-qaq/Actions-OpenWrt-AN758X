@@ -71,8 +71,14 @@ class MultiprofileImages(unittest.TestCase):
         self.assertEqual(cfg['CONFIG_TARGET_PER_DEVICE_ROOTFS'], 'y')
         extras = '\n'.join(v for k, v in cfg.items() if k.startswith('CONFIG_TARGET_DEVICE_PACKAGES_'))
         for private in PRIVATE_FTTR_PACKAGES:
-            self.assertNotIn(private, extras)
+            self.assertNotIn(private, extras.replace('"', '').split())
             self.assertNotIn('CONFIG_PACKAGE_' + private, cfg)
+
+    def test_mesh_in_both_subtargets(self):
+        for soc in ('an7581', 'an7583'):
+            cfg = self.generate(soc)
+            for pkg in ('xxeasymesh', 'luci-app-xxeasymesh'):
+                self.assertEqual(cfg['CONFIG_PACKAGE_' + pkg], 'y')
 
     def test_current_upstream_fttr_names_do_not_reach_public_images(self):
         # Regression: APK failed on world[openwrt-fttr] after defconfig

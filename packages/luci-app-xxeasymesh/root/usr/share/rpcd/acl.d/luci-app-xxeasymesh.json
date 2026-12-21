@@ -1,0 +1,17 @@
+{
+  "luci-app-xxeasymesh": {
+    "description": "Grant access to XxEasyMesh status, ticket launch, rollback, AP-agent join, and UCI config",
+    "read": {
+      "ubus": {
+        "xxeasymesh": [ "status", "logs", "ticket" ]
+      },
+      "uci": [ "xxeasymesh" ]
+    },
+    "write": {
+      "ubus": {
+        "xxeasymesh": [ "rollback", "restart", "join_agent" ]
+      },
+      "uci": [ "xxeasymesh" ]
+    }
+  }
+}

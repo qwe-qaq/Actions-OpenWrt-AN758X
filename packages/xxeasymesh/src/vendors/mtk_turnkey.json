@@ -1,0 +1,35 @@
+{
+  "id": "mtk_turnkey",
+  "display_name": "MTK Turnkey EasyMesh Generic Family",
+  "priority": 50,
+  "match": {
+    "m1_manufacturer": ["mediatek", "mtk"],
+    "search_signature": {
+      "supported_service": 1,
+      "searched_service": 0,
+      "cmdu_version": 0
+    }
+  },
+  "wire": {
+    "cmdu_version": 0,
+    "unicast_flags": "0x80",
+    "multicast_relay_flags": "0xC0",
+    "beacon_report_0x9a_len": 28
+  },
+  "wsc": {
+    "layout": "mtk_flat",
+    "kdf": "hostap",
+    "mirror_m1_rfbands": true,
+    "enable_multiap_ext_subelem": false,
+    "renew_required_tlvs": ["0x01", "0x0F", "0x10"],
+    "per_band_timeout_sec": 25
+  },
+  "quirks": {
+    "orphan_unlock_via_0x0008": true,
+    "autoconfig_bare_response": true,
+    "single_ssid_per_band": true,
+    "supports_80211r_sync": false,
+    "backhaul_force_wpa2": true,
+    "steer_fallback": "assoc_control_0x8016"
+  }
+}
