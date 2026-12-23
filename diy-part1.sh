@@ -292,25 +292,48 @@ if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FT
   done
 
   # -------------------------------------------------------
-  # openwrt-fttr 的 Rust include 路径修复（新布局）
-  # fttr/Makefile 第 14 行仍是旧路径：
-  #   include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
-  # immortalwrt 把 Rust 迁到主仓后该目录已消失，dump 阶段 make 会直接报
-  # "No such file or directory"，包不进 tmp/.packageinfo。改成
-  # $(INCLUDE_DIR)/rust-package.mk（= $(TOPDIR)/include/rust-package.mk），
-  # 该文件由 PonWrt 源码树自带，且会连带 include rust-values.mk。
+  # Rust include 旧路径的【全树】修复（新布局）
+  # immortalwrt 把 Rust 迁到主仓后 feeds/packages/lang/rust/ 已消失，但仍有
+  # 一批包硬 include 旧路径，make 解析时会报：
+  #   make[2]: *** No rule to make target '.../feeds/packages/lang/rust/rust-package.mk'. Stop.
+  # 已确认的（都在 12 份配置里或为 FTTR 依赖链）：
+  #   package/custom/openwrt-fttr/Makefile          （fxfall 上游 fttr/）
+  #   feeds/pon_userspace/airoha-ponctl/Makefile     （12 份 config 全 =y 的 PON 关键包）
+  #   feeds/pon_userspace/airoha-pon-daemons/Makefile
+  # 与其逐个 sed，不如全树扫 Makefile / *.mk，统一改成
+  # $(INCLUDE_DIR)/rust-package.mk（= $(TOPDIR)/include/rust-package.mk）。
+  # 该文件由源码树自带，且会连带 include 同目录的 rust-values.mk。
+  # 只扫实体目录：package/feeds/* 是指向 feeds/* 的符号链接，改 feeds 即可。
   # -------------------------------------------------------
-  FTTR_MK="$PKG_DIR/openwrt-fttr/Makefile"
-  if [ "$RUST_LAYOUT" = "new" ] && [ -f "$FTTR_MK" ] && \
-     grep -qF 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
-    sed -i 's|$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|$(INCLUDE_DIR)/rust-package.mk|' "$FTTR_MK"
-    if grep -qF '$(INCLUDE_DIR)/rust-package.mk' "$FTTR_MK" && \
-       ! grep -qF 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
-      echo "✅ openwrt-fttr 的 rust include 已切到 \$(INCLUDE_DIR)/rust-package.mk（新布局）"
-    else
-      echo "::error::openwrt-fttr 的 rust include 路径改写失败，检查 fttr/Makefile 是否换了写法"
+  if [ "$RUST_LAYOUT" = "new" ]; then
+    OLD_RUST_MK='$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk'
+    NEW_RUST_MK='$(INCLUDE_DIR)/rust-package.mk'
+    export OLD_RUST_MK NEW_RUST_MK
+    RUST_MK_SCAN=""
+    for d in package/custom feeds; do [ -d "$d" ] && RUST_MK_SCAN="$RUST_MK_SCAN $d"; done
+    RUST_MK_LIST=$(find -L $RUST_MK_SCAN -type f \( -name Makefile -o -name '*.mk' \) \
+                     -exec grep -lF "$OLD_RUST_MK" {} + 2>/dev/null | sort -u || true)
+    if [ -n "$RUST_MK_LIST" ]; then
+      echo "   Rust 旧路径改写，命中 $(printf '%s\n' "$RUST_MK_LIST" | wc -l) 个文件:"
+      printf '%s\n' "$RUST_MK_LIST" | sed 's/^/     /'
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        perl -pi -e 'BEGIN { $o = quotemeta($ENV{"OLD_RUST_MK"}); $n = $ENV{"NEW_RUST_MK"}; } s/$o/$n/g' "$f"
+      done <<< "$RUST_MK_LIST"
+    fi
+    # 复核：这些文件里不该再有旧路径；openwrt-fttr 是 FTTR 链上最关键的
+    LEFT=$(find -L $RUST_MK_SCAN -type f \( -name Makefile -o -name '*.mk' \) \
+             -exec grep -lF "$OLD_RUST_MK" {} + 2>/dev/null | sort -u || true)
+    if [ -n "$LEFT" ]; then
+      echo "::error::以下文件仍 include 旧 rust 路径:"; printf '%s\n' "$LEFT" | sed 's/^/     /'
       exit 1
     fi
+    FTTR_MK="$PKG_DIR/openwrt-fttr/Makefile"
+    if [ -f "$FTTR_MK" ] && ! grep -qF "$NEW_RUST_MK" "$FTTR_MK"; then
+      echo "::error::openwrt-fttr/Makefile 没有切到 \$(INCLUDE_DIR)/rust-package.mk，检查上游是否换了 include 写法"
+      exit 1
+    fi
+    [ -n "$RUST_MK_LIST" ] && echo "✅ Rust include 已全部切到 \$(INCLUDE_DIR)/rust-package.mk（新布局）"
   fi
 
   # -------------------------------------------------------

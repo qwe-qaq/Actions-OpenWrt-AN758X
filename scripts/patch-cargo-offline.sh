@@ -21,9 +21,13 @@ OW="${1:-$PWD}"
 cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
 # 只看构建脚本本身：build_dir / staging_dir 里是解压出来的副本，改了没用
+# ⚠ 新 Rust 布局（2026-12-23）把 rust-package.mk 从 feeds/packages/lang/rust
+#   迁到主仓 include/，那里自带 CARGO_PKG_ARGS=...--offline，必须一起扫到，
+#   否则 openwrt-fttr 编译时仍会被禁止联网（package 目录下的 --frozen 摘了也没用）。
+SCAN_DIRS="package feeds include"
 LIST=$(grep -rlE -- '--frozen|--offline' \
          --include=Makefile --include='*.mk' \
-         package feeds 2>/dev/null \
+         $SCAN_DIRS 2>/dev/null \
        | grep -v -e '/build_dir/' -e '/staging_dir/' || true)
 
 if [ -z "$LIST" ]; then
@@ -55,7 +59,7 @@ echo "共处理 $CHANGED 个文件（--locked 保留，仅去掉禁止联网的�
 # 复核：还有没有漏网的（比如参数被拼在变量里、跨行续行）
 LEFT=$(grep -rlE -- '--frozen|--offline' \
          --include=Makefile --include='*.mk' \
-         package feeds 2>/dev/null \
+         $SCAN_DIRS 2>/dev/null \
        | grep -v -e '/build_dir/' -e '/staging_dir/' || true)
 if [ -n "$LEFT" ]; then
   echo "::warning::仍有文件包含离线参数（可能是跨行拼接，需人工确认）："

@@ -47,6 +47,17 @@ log "===== Rust 预编译工具链 ====="
 # ---------------------------------------------------------------
 # 0. 前置检查
 # ---------------------------------------------------------------
+# 新 Rust 布局（2026-12-23）：immortalwrt 主仓自带 tools/rust +
+# include/rust-package.mk / include/rust-values.mk，并由
+# config/check-rust-prebuilt.sh 决定预编译工具链（runner 的 x86_64-gnu 默认可用）。
+# 这时不要再往 tools/rust/Makefile 注入 ci-prebuilt.mk（HostBuild 定义已变），
+# 明确跳过，避免打出「树里没有 lang/rust → 退回源码自举」这种误导性提示。
+if [ -f "$PWD/include/rust-package.mk" ] && [ -d "$PWD/tools/rust" ]; then
+  log "Rust: 新布局（include/rust-package.mk + tools/rust），由主仓预编译 Rust 机制接管，跳过 CI 注入"
+  save_report
+  exit 0
+fi
+
 RUST_FEED="$PWD/feeds/packages/lang/rust"
 if [ ! -f "$RUST_FEED/Makefile" ]; then
   warn "Rust: 树里没有 feeds/packages/lang/rust，跳过"
