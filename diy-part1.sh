@@ -11,7 +11,7 @@ echo "=========================================="
 PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"
 # 本 CI 仓库根目录（脚本随 checkout 一起下来，workflow 用绝对路径调用）
-# 预编译 / 本地维护的包放在 packages/ 下，由下面 ADD_XXEASYMESH 那段拷进 package/custom。
+# 预编译 / 本地维护的包放在 packages/ 下（XxEasyMesh 那段，当前已关闭）。
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ---------------------------------------------------------
 # 插件开关
@@ -46,14 +46,15 @@ ADD_LUCI_APP=true       # qwe-qaq/luci-app 仓库（monorepo）
                         #   │  ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
                         #   └─ luci-app-fttr-bootsel 开机选 FTTR 开/关（系统 → fttr状态）
                         #      ★仅 h3c_hm2004-du 的 config =y：改写 U-Boot env 切 FIT 配置
-ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界面
-                        #   源是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
+ADD_XXEASYMESH=false   # XxEasyMesh：已关闭，全系改用 ZMesh（见下方 ADD_ZMESH）
+                        #   源本是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
                         #   （不走 git clone：上游只发 tar.gz，没有源码仓）
-                        #   ⚠ 二进制 7.4 MiB，rootfs 会实打实变大，机型上装不下就关掉
+                        #   ⚠ 与 ZMesh 同为 Mesh 控制面，同时开会争抢 hostapd / UCI wireless；
+                        #     12 份 configs/*.config 已把两个包写成 is not set，两处必须一致
 # 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉仓库」时 workflow 注入 ADD_FTTR=false
 : "${ADD_ZMESH:=true}"      # ZMesh：跨厂商 Mesh 控制端 + 802.11k/v/r 漫游（fxfall/zmesh@main）
                             #   拉 zmesh/ 与 luci-app-zmesh/ 进 package/custom，可用 ADD_ZMESH=false 关
-                            #   ⚠ 与 XxEasyMesh 同为 Mesh 控制面，同时开见下方 ::warning::，建议二选一
+                            #   ⚠ 12 份 configs/*.config 已统一 =y；XxEasyMesh 已关为 is not set
 : "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
 : "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
 : "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流 FTTR_TOP.sbit ★仅 HM2004-DU
@@ -115,7 +116,7 @@ fi
 # 上游只发 xxeasymesh-<ver>-aarch64.tar.gz，没有源码仓，所以这里不 clone：
 # 解包后的内容随本仓库走（packages/xxeasymesh、packages/luci-app-xxeasymesh），
 # 整目录拷进 package/custom。目录名即包名（luci.mk 用 $(notdir $(CURDIR))），不能改名。
-# 对应 configs/*.config 里的 CONFIG_PACKAGE_xxeasymesh / luci-app-xxeasymesh =y。
+# 对应 configs/*.config 里的 CONFIG_PACKAGE_xxeasymesh / luci-app-xxeasymesh（当前均为 is not set）。
 # =========================================================
 if [ "$ADD_XXEASYMESH" = "true" ]; then
   for p in xxeasymesh luci-app-xxeasymesh; do
@@ -144,8 +145,9 @@ fi
 #   luci-app-zmesh/ : LuCI 界面（include feeds/luci/luci.mk，目录名即包名，不能改名）
 # ⚠ 拷进去的是源码树形态，不是独立 IPK/APK：上游仓库自带的
 #   .github/workflows 只产出独立包，不参与本 CI 的固件组装。
-# ⚠ 依赖已由 configs 备齐：ip-bridge / luci-base / rpcd-mod-ucode /
-#   wpad-openssl + hostapd-common（zmeshd_local_hapd 直连 /var/run/hostapd）。
+# ⚠ 依赖已由 configs 备齐：ip-bridge / luci-base / rpcd-mod-ucode 12 份全 =y；
+#   有无线机型另有 wpad-openssl + hostapd-common（zmeshd_local_hapd 直连 /var/run/hostapd），
+#   无无线机型（第 15 段关了 wpad/hostapd）本机自管不适用，主控与零注入纳管照常。
 # =========================================================
 if [ "$ADD_ZMESH" = "true" ]; then
   ZMESH_TMP="$(mktemp -d)/zmesh"
@@ -170,10 +172,7 @@ if [ "$ADD_ZMESH" = "true" ]; then
     echo "⚠ 已补 BuildPackage 扫描标记"
   fi
   rm -rf "$ZMESH_TMP"
-
-  if [ "$ADD_XXEASYMESH" = "true" ]; then
-    echo "::warning::ADD_ZMESH 与 ADD_XXEASYMESH 同时开启：两套 Mesh 控制面可能争抢 hostapd 控制套接字与 UCI wireless，建议二选一（把 configs/*.config 里 xxeasymesh / luci-app-xxeasymesh 改成 is not set）"
-  fi
+  echo "   XxEasyMesh 已在 configs/*.config 关闭，不会与 ZMesh 争抢 hostapd / UCI wireless"
 fi
 
 # =========================================================
