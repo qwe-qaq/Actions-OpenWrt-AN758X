@@ -105,12 +105,6 @@
 
 当前 12 份 config 里实际 `=y` 的通用第三方包只有：`luci-app-airoha-npu`、`luci-app-pon-status`、`luci-app-natmode`、`luci-app-igmpproxy`、`xxeasymesh`、`luci-app-xxeasymesh`；`luci-app-ledpanel` 仅 AN4475-G2，`luci-app-fttr-bootsel` 仅 HM2004-DU。PassWall / OpenClash / DNS / VPN 等可选插件在配置第 19 节默认注释，`Validate configuration` 对 `luci-app-passwall` / `xray-core` / `sing-box` 未启用只给 warning。
 
-几个实现细节：
-
-- `ADD_LUCI_APP` 来自 `qwe-qaq/luci-app` monorepo，一次拷 5 个包：natmode、pon-status、igmpproxy、ledpanel、fttr-bootsel。
-- `ADD_XXEASYMESH` 不 clone：直接把本仓库 `packages/xxeasymesh`（2.0.3，aarch64 静态二进制 `xxeasymeshd`，Web 7890）和 `packages/luci-app-xxeasymesh` 拷进 `package/custom`，并校验二进制存在。
-- MOSDNS / SMARTDNS / PASSWALL / TAILSCALE 本体 feeds 已有同名包，脚本只拷 LuCI 前端，避免索引出现两个同名 `Package`；`luci-app-mosdns` 额外带 `geo2txt`，watchdog 需连本体一起拷，OAF 拷 `luci-app-oaf` / `appfilter` / `kmod-oaf`。
-- 脚本还会从 immortalwrt 补回 `libffi` 定义（python3 `_ctypes` 需要 `ffi.h`）、清理重复嵌套包目录、校验 `tmp/.packageinfo` 必装项，并给 `target/linux/airoha/*/config-6.*` 补 `# CONFIG_NET_AIROHA_SOC_WED is not set`，避免内核 Kconfig 在 CI 里交互式追问。
 
 ## 构建流程与校验
 
