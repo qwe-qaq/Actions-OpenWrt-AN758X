@@ -51,6 +51,9 @@ ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界�
                         #   （不走 git clone：上游只发 tar.gz，没有源码仓）
                         #   ⚠ 二进制 7.4 MiB，rootfs 会实打实变大，机型上装不下就关掉
 # 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉仓库」时 workflow 注入 ADD_FTTR=false
+: "${ADD_ZMESH:=true}"      # ZMesh：跨厂商 Mesh 控制端 + 802.11k/v/r 漫游（fxfall/zmesh@main）
+                            #   拉 zmesh/ 与 luci-app-zmesh/ 进 package/custom，可用 ADD_ZMESH=false 关
+                            #   ⚠ 与 XxEasyMesh 同为 Mesh 控制面，同时开见下方 ::warning::，建议二选一
 : "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
 : "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
 : "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流 FTTR_TOP.sbit ★仅 HM2004-DU
@@ -132,6 +135,45 @@ if [ "$ADD_XXEASYMESH" = "true" ]; then
     exit 1
   fi
   echo "   xxeasymeshd: $(du -h "$PKG_DIR/xxeasymesh/src/xxeasymeshd" | cut -f1)"
+fi
+
+# =========================================================
+# ZMesh —— 跨厂商 Wi-Fi Mesh 控制端与 802.11k/v/r 无缝漫游引擎
+#   源 https://github.com/fxfall/zmesh（分支 main），GPL-2.0-only
+#   zmesh/          : 一份 Makefile 生成 zmeshd-ir / zmeshd / zmesh-ctl / 7 个 zmesh-mod-* 共 10 个包
+#   luci-app-zmesh/ : LuCI 界面（include feeds/luci/luci.mk，目录名即包名，不能改名）
+# ⚠ 拷进去的是源码树形态，不是独立 IPK/APK：上游仓库自带的
+#   .github/workflows 只产出独立包，不参与本 CI 的固件组装。
+# ⚠ 依赖已由 configs 备齐：ip-bridge / luci-base / rpcd-mod-ucode /
+#   wpad-openssl + hostapd-common（zmeshd_local_hapd 直连 /var/run/hostapd）。
+# =========================================================
+if [ "$ADD_ZMESH" = "true" ]; then
+  ZMESH_TMP="$(mktemp -d)/zmesh"
+  if ! clone "https://github.com/fxfall/zmesh" "$ZMESH_TMP" main; then
+    echo "::error::fxfall/zmesh 拉取失败，zmeshd / luci-app-zmesh 会被 defconfig 剔除"
+    exit 1
+  fi
+  for p in zmesh luci-app-zmesh; do
+    if [ ! -f "$ZMESH_TMP/$p/Makefile" ]; then
+      echo "::error::$ZMESH_TMP/$p/Makefile 不存在，包无法被索引"
+      exit 1
+    fi
+    rm -rf "$PKG_DIR/$p"
+    cp -a "$ZMESH_TMP/$p" "$PKG_DIR/$p"
+    echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
+  done
+  # luci.mk / scan.mk 靠 "# call BuildPackage" 文本标记决定 Makefile 是否进 FILELIST，
+  # 缺了就不 DUMP、不进 tmp/.packageinfo（与 luci-app-fttr 的兜底同理）。
+  ZMESH_MK="$PKG_DIR/luci-app-zmesh/Makefile"
+  if ! grep -qE 'call[[:space:]]+(Build/DefaultTargets|BuildPackage|BuildContainer|BuildCompose|KernelPackage)' "$ZMESH_MK"; then
+    printf '\n# call BuildPackage - OpenWrt buildroot signature\n' >> "$ZMESH_MK"
+    echo "⚠ 已补 BuildPackage 扫描标记"
+  fi
+  rm -rf "$ZMESH_TMP"
+
+  if [ "$ADD_XXEASYMESH" = "true" ]; then
+    echo "::warning::ADD_ZMESH 与 ADD_XXEASYMESH 同时开启：两套 Mesh 控制面可能争抢 hostapd 控制套接字与 UCI wireless，建议二选一（把 configs/*.config 里 xxeasymesh / luci-app-xxeasymesh 改成 is not set）"
+  fi
 fi
 
 # =========================================================
@@ -515,6 +557,7 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
       oaf)             echo "kmod-oaf" ;;
       h3c-fmcs)        echo "kmod-h3c-fmcs" ;;
       fiberhome-fsl) echo "kmod-fiberhome-fsl" ;;
+      zmesh)           echo "zmeshd-ir" ;;  # 一份 Makefile 出 10 个包，取首个作判据
       *)               echo "$1" ;;
     esac
   }
@@ -598,6 +641,7 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_WATCHDOG"  = "true" ] && REQUIRED="$REQUIRED luci-app-watchdog"
   [ "$ADD_TASKPLAN"  = "true" ] && REQUIRED="$REQUIRED luci-app-taskplan"
   [ "$ADD_OAF"       = "true" ] && REQUIRED="$REQUIRED luci-app-oaf"
+  [ "$ADD_ZMESH"     = "true" ] && REQUIRED="$REQUIRED zmeshd-ir zmeshd zmesh-ctl luci-app-zmesh"
   true
   if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FTTR_PROFILE" = "fiberhome_an4475-g2" ]; }; then
     # 两平台共用：luci-app-fttr → openwrt-fttr
