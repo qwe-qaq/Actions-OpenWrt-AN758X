@@ -50,22 +50,32 @@ log "===== Rust 预编译工具链 ====="
 # 新 Rust 布局（2026-12-23）：immortalwrt 主仓自带 tools/rust +
 # include/rust-package.mk / include/rust-values.mk，并由
 # config/check-rust-prebuilt.sh 决定预编译工具链（runner 的 x86_64-gnu 默认可用）。
-# 这时不要再往 tools/rust/Makefile 注入 ci-prebuilt.mk（HostBuild 定义已变），
-# 明确跳过，避免打出「树里没有 lang/rust → 退回源码自举」这种误导性提示。
+#
+# ⚠ 不能在这里直接 exit 0（run #457 的教训）：本脚本下面 4.5 段还负责把
+#   cargo / rustc / rustdoc 软链接放进 staging_dir，1~4 段负责装目标平台 std。
+#   缓存命中时 workflow 的 `Build tools & toolchain` 被跳过，tools/rust 的
+#   Host/Install 不会跑，这条路径没人补：include/rust-values.mk 里
+#   CARGO:=$(STAGING_DIR)/host/bin/cargo 指向的文件不存在，make 执行
+#   $(CARGO) 时报 Error 127（airoha-ponctl 编译失败）。
+# 所以新布局只是「不注入 ci-prebuilt.mk」（那个 Makefile 已不存在），
+# 其余照做，且额外补 $(STAGING_DIR)/host/bin 这条新路径。
+RUST_NEW_LAYOUT=0
+RUST_VALUES_MK="feeds/packages/lang/rust/rust-values.mk"
 if [ -f "$PWD/include/rust-package.mk" ] && [ -d "$PWD/tools/rust" ]; then
-  log "Rust: 新布局（include/rust-package.mk + tools/rust），由主仓预编译 Rust 机制接管，跳过 CI 注入"
-  save_report
-  exit 0
+  RUST_NEW_LAYOUT=1
+  RUST_VALUES_MK="include/rust-values.mk"
+  log "Rust: 新布局（include/rust-package.mk + tools/rust）—— 仍由 CI 补齐 cargo/rustc 与目标 std，但不注入 ci-prebuilt.mk"
 fi
 
 RUST_FEED="$PWD/feeds/packages/lang/rust"
-if [ ! -f "$RUST_FEED/Makefile" ]; then
-  warn "Rust: 树里没有 feeds/packages/lang/rust，跳过"
-  exit 0
-fi
-
-if [ ! -f "$RUST_FEED/rust-values.mk" ]; then
-  bail "Rust: 缺 rust-values.mk（拿不到 RUSTC_TARGET_ARCH），退回源码自举"
+if [ "$RUST_NEW_LAYOUT" != "1" ]; then
+  if [ ! -f "$RUST_FEED/Makefile" ]; then
+    warn "Rust: 树里没有 feeds/packages/lang/rust，跳过"
+    exit 0
+  fi
+  if [ ! -f "$RUST_FEED/rust-values.mk" ]; then
+    bail "Rust: 缺 rust-values.mk（拿不到 RUSTC_TARGET_ARCH），退回源码自举"
+  fi
 fi
 
 # ---------------------------------------------------------------
@@ -113,10 +123,11 @@ log "libc 判定: $LIBC"
 RUST_TARGET=""
 if [ -n "$BOARD" ]; then
   RUST_TARGET=$(make --no-print-directory -s -f - \
-    TOPDIR="$PWD" BOARD="$BOARD" SUBTARGET="$SUBTARGET" ci-rust-target 2>/dev/null <<'MAKE'
+    TOPDIR="$PWD" BOARD="$BOARD" SUBTARGET="$SUBTARGET" \
+    RUST_VALUES_MK="$RUST_VALUES_MK" ci-rust-target 2>/dev/null <<'MAKE'
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/target.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-values.mk
+include $(TOPDIR)/$(RUST_VALUES_MK)
 .PHONY: ci-rust-target
 ci-rust-target:
 	@printf '%s\n' '$(RUSTC_TARGET_ARCH)'
@@ -219,7 +230,11 @@ done
 #   装一个同版本 toolchain（约 1~3 分钟），失败就退回 runner 的。
 # ---------------------------------------------------------------
 if [ "${RUST_PIN_FEED:-0}" = "1" ]; then
-  FEED_VER=$(sed -n 's/^PKG_VERSION:=//p' "$RUST_FEED/Makefile" 2>/dev/null | head -1 | tr -d ' \r')
+  if [ "$RUST_NEW_LAYOUT" = "1" ]; then
+    FEED_VER=$(sed -n 's/^RUST_VERSION:=//p' include/rust-values.mk 2>/dev/null | head -1 | tr -d ' \r')
+  else
+    FEED_VER=$(sed -n 's/^PKG_VERSION:=//p' "$RUST_FEED/Makefile" 2>/dev/null | head -1 | tr -d ' \r')
+  fi
   PIN_OK=0
   if [ -z "$FEED_VER" ]; then
     warn "Rust: 读不到 feed 的 PKG_VERSION，继续用 runner 的 $RUST_TOOLCHAIN"
@@ -257,8 +272,31 @@ mkdir -p "$HOSTBIN"
 for t in cargo rustc rustdoc; do
   ln -sfn "$RUST_ROOT/bin/$t" "$HOSTBIN/$t"
 done
-# 戳不清掉，Host/Install 不重跑，链接就还是缓存里那个（指向上一个 toolchain）
-rm -f "$PWD"/staging_dir/host/stamp/.rust_installed "$PWD"/staging_dir/hostpkg/stamp/.rust_installed 2>/dev/null
+
+# ⚠ 新布局的 include/rust-values.mk 在 CONFIG_USE_RUST_TOOLCHAIN 未设时把
+#   CARGO/RUSTC 定义成 $(STAGING_DIR)/host/bin/cargo|rustc，即
+#   staging_dir/target-<...>/host/bin/ —— 与上面的 staging_dir/host/bin 不是同一个目录。
+#   旧布局 rust-prebuilt.mk 的 Host/Install 恰好是往 $(STAGING_DIR)/host/bin 放软链接，
+#   新布局不再注入那个文件，缓存命中时 tools/install 又被跳过，这条路径就空了：
+#   make 展开 $(CARGO) 后执行不存在的命令 → Error 127（run #457 / airoha-ponctl）。
+#   这里对所有 staging_dir/target-* 都补一份，覆盖两种 CARGO 定义。
+for d in "$PWD"/staging_dir/target-*; do
+  [ -d "$d" ] || continue
+  TB="$d/host/bin"
+  mkdir -p "$TB"
+  for t in cargo rustc rustdoc; do
+    ln -sfn "$RUST_ROOT/bin/$t" "$TB/$t"
+  done
+  log "已补齐: ${TB#$PWD/}/{cargo,rustc,rustdoc} → $RUST_ROOT/bin/"
+done
+
+# 旧布局：戳不清掉，Host/Install 不重跑，链接就还是缓存里那个（指向上一个 toolchain）。
+# 新布局不清戳：tools/rust 是 tools 包，戳机制不同（.rust_files / .rust_dirs +
+# host-build 的 installed 戳），清了反而会让 world 重做整个 Host/Install，
+# 触发预编译组件下载；缓存命中时 tools/install 本就跳过，软链接已够用。
+if [ "$RUST_NEW_LAYOUT" != "1" ]; then
+  rm -f "$PWD"/staging_dir/host/stamp/.rust_installed "$PWD"/staging_dir/hostpkg/stamp/.rust_installed 2>/dev/null
+fi
 
 EFF="$HOSTBIN/rustc"
 SYSROOT=$("$EFF" --print sysroot 2>/dev/null || true)
@@ -290,9 +328,13 @@ fi
 #   随版本变，产物不完全相同；极少数 crate 在新版上会报错（版本相关，不是
 #   静默错误）。两个版本号并排打出来，出问题时一眼能判断是不是版本引起的。
 # ---------------------------------------------------------------
-FEED_RUST_VER=$(sed -n 's/^PKG_VERSION:=//p' "$RUST_FEED/Makefile" 2>/dev/null | head -1 | tr -d ' \r')
+if [ "$RUST_NEW_LAYOUT" = "1" ]; then
+  FEED_RUST_VER=$(sed -n 's/^RUST_VERSION:=//p' include/rust-values.mk 2>/dev/null | head -1 | tr -d ' \r')
+else
+  FEED_RUST_VER=$(sed -n 's/^PKG_VERSION:=//p' "$RUST_FEED/Makefile" 2>/dev/null | head -1 | tr -d ' \r')
+fi
 RUNNER_RUST_VER=$("$RUST_ROOT/bin/rustc" --version 2>/dev/null | awk '{print $2}')
-log "rustc 版本：feed 期望 ${FEED_RUST_VER:-未知} ｜ 实际使用 ${RUNNER_RUST_VER:-未知}"
+log "rustc 版本：树期望 ${FEED_RUST_VER:-未知} ｜ 实际使用 ${RUNNER_RUST_VER:-未知}"
 if [ -n "${FEED_RUST_VER:-}" ] && [ -n "${RUNNER_RUST_VER:-}" ] \
    && [ "$FEED_RUST_VER" != "$RUNNER_RUST_VER" ]; then
   log "  两者不同属正常（这就是省下 30~60 分钟的原因）；若 rust 包编译报版本相关错误，"
@@ -305,6 +347,7 @@ fi
 #    必须在 OpenWrt 展开 HostBuild 规则【之前】插入，
 #    所以 sed 插到 $(eval $(call HostBuild)) 之前。
 # ---------------------------------------------------------------
+if [ "$RUST_NEW_LAYOUT" != "1" ]; then
 {
   printf 'CI_RUST_ROOT:=%s\n' "$RUST_ROOT"
   cat "$SCRIPT_DIR/rust-prebuilt.mk"
@@ -336,10 +379,13 @@ fi
 #   双引号里的 $(...) 会被 shell 当命令替换执行，
 #   直接报 "意外令牌附近语法错误 '('"（第147行就是这么炸的）。
 log "注入: $MARKER（在 HostBuild 求值之前）"
+else
+  log "新布局：不注入 ci-prebuilt.mk（feeds/packages/lang/rust/Makefile 已不存在）；cargo/rustc 由上面 4.5 的软链接提供"
+fi
 
 "$RUST_ROOT/bin/rustc" --version | tee -a "$REPORT"
 log "✅ 使用 runner 的 Rust（$RUST_TOOLCHAIN），跳过源码自举（省 30~60 分钟）"
-sha256sum "$RUST_MAKEFILE" >> "$REPORT"
+[ "$RUST_NEW_LAYOUT" != "1" ] && sha256sum "$RUST_MAKEFILE" >> "$REPORT"
 
 save_report
 exit 0
