@@ -215,13 +215,29 @@ if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FT
     exit 1
   fi
 
-  # openwrt-fttr 硬 include 了 feeds/packages/lang/rust/rust-package.mk，
-  # 这个文件不在的话 dump 直接失败、包静默不进索引。两个平台都要校验。
-  if [ "$ADD_FTTR_TOOLS" = "true" ] && [ ! -f feeds/packages/lang/rust/rust-package.mk ]; then
-    echo "::error::未找到 feeds/packages/lang/rust/rust-package.mk，openwrt-fttr 无法索引"
-    echo "        确认 packages feed 已 update + install；或把 ADD_FTTR_TOOLS 置为 false"
+  # -------------------------------------------------------
+  # Rust 布局探测（2026-12-23 上游迁移）
+  # immortalwrt/packages 的 master 已删除 lang/rust，Rust 工具链移进 immortalwrt
+  # 主仓：tools/rust/ + include/rust-package.mk / include/rust-values.mk
+  # （PonWrt fork 已跟进，include/rust-package.mk 存在）。
+  # openwrt-fttr 的 fttr/Makefile 仍硬 include 旧路径
+  # $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk，下面拷贝完会改掉。
+  # 这里先确认「新布局在」，否则 dump 直接失败、包静默不进索引。
+  # -------------------------------------------------------
+  RUST_LAYOUT="none"
+  if [ -f include/rust-package.mk ]; then
+    RUST_LAYOUT="new"   # 主仓 include/ + tools/rust
+  elif [ -f feeds/packages/lang/rust/rust-package.mk ]; then
+    RUST_LAYOUT="old"   # 旧 packages feed lang/rust
+  fi
+  if [ "$ADD_FTTR_TOOLS" = "true" ] && [ "$RUST_LAYOUT" = "none" ]; then
+    echo "::error::找不到 rust-package.mk：新布局缺 include/rust-package.mk，旧布局缺 feeds/packages/lang/rust/rust-package.mk"
+    echo "        openwrt-fttr 的 Makefile 硬 include 它，缺了 dump 会失败、包静默不进索引"
+    echo "        确认源码树是已跟进 Rust 迁移的 PonWrt/ImmortalWrt；不需要 FTTR 就把 ADD_FTTR_TOOLS 置为 false"
     exit 1
   fi
+  [ "$RUST_LAYOUT" = "new" ] && echo "   Rust: 新布局（include/rust-package.mk + tools/rust），稍后改 openwrt-fttr 的 include 路径"
+  [ "$RUST_LAYOUT" = "old" ] && echo "   Rust: 旧布局（feeds/packages/lang/rust），保持原有 include 路径"
 
   FTTR_TOOLS_SRC=""
   for cand in fttr fttr-tools h3c-fttr-tools openwrt-fttr; do
@@ -274,6 +290,52 @@ if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FT
     cp -a "$FTTR_FEED_TMP/$p" "$PKG_DIR/$dst"
     echo "✅ 已拷贝: $p → $dst  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$dst/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
   done
+
+  # -------------------------------------------------------
+  # openwrt-fttr 的 Rust include 路径修复（新布局）
+  # fttr/Makefile 第 14 行仍是旧路径：
+  #   include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+  # immortalwrt 把 Rust 迁到主仓后该目录已消失，dump 阶段 make 会直接报
+  # "No such file or directory"，包不进 tmp/.packageinfo。改成
+  # $(INCLUDE_DIR)/rust-package.mk（= $(TOPDIR)/include/rust-package.mk），
+  # 该文件由 PonWrt 源码树自带，且会连带 include rust-values.mk。
+  # -------------------------------------------------------
+  FTTR_MK="$PKG_DIR/openwrt-fttr/Makefile"
+  if [ "$RUST_LAYOUT" = "new" ] && [ -f "$FTTR_MK" ] && \
+     grep -qF 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
+    sed -i 's|$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|$(INCLUDE_DIR)/rust-package.mk|' "$FTTR_MK"
+    if grep -qF '$(INCLUDE_DIR)/rust-package.mk' "$FTTR_MK" && \
+       ! grep -qF 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
+      echo "✅ openwrt-fttr 的 rust include 已切到 \$(INCLUDE_DIR)/rust-package.mk（新布局）"
+    else
+      echo "::error::openwrt-fttr 的 rust include 路径改写失败，检查 fttr/Makefile 是否换了写法"
+      exit 1
+    fi
+  fi
+
+  # -------------------------------------------------------
+  # h3c-fmcs 上游 fmcs_main.c 的编译修复（内核 6.18 + GCC 15.3）
+  # fmcs_dev_ioctl() 在 302-324 行调用 4 个 fmcs_fpga_stream_* static 函数，
+  # 定义却排在 440/490/522/552 行且没有前置声明。GCC 14 起
+  # -Wimplicit-function-declaration 默认升级为 error，直接报：
+  #   error: implicit declaration of function 'fmcs_fpga_stream_begin'
+  #   error: static declaration of '...' follows non-static declaration
+  # 只补 4 个原型，不改任何运行行为；上游修好后靠标记自动跳过。
+  # -------------------------------------------------------
+  FMCS_MAIN="$PKG_DIR/h3c-fmcs/src/fmcs_main.c"
+  if [ -f "$FMCS_MAIN" ] && ! grep -q "PonWrt CI: FPGA stream forward declarations" "$FMCS_MAIN"; then
+    FMCS_PROTOS=$'/* PonWrt CI: FPGA stream forward declarations */\nstatic int fmcs_fpga_stream_begin(struct fmcs_priv *priv, struct file *file,\n\t\t\t\t  u32 source);\nstatic int fmcs_fpga_stream_write(struct fmcs_priv *priv, struct file *file,\n\t\t\t\t  const struct fmcs_fpga_stream_write *req);\nstatic int fmcs_fpga_stream_finish(struct fmcs_priv *priv, struct file *file,\n\t\t\t\t   const u8 sha256[32]);\nstatic int fmcs_fpga_stream_abort(struct fmcs_priv *priv, struct file *file);\n'
+    awk -v ins="$FMCS_PROTOS" '{ print; if ($0 == "#include \"fmcs.h\"") print ins }' \
+        "$FMCS_MAIN" > "$FMCS_MAIN.tmp"
+    if [ -s "$FMCS_MAIN.tmp" ] && grep -q "PonWrt CI: FPGA stream forward declarations" "$FMCS_MAIN.tmp"; then
+      mv "$FMCS_MAIN.tmp" "$FMCS_MAIN"
+      echo "✅ 已补 h3c-fmcs 的 4 个前置声明（GCC 15 implicit-declaration 修复）"
+    else
+      echo "::error::h3c-fmcs 前置声明注入失败：没匹配到 #include \"fmcs.h\" 锚点，检查上游是否改了头文件或已自行修复"
+      rm -f "$FMCS_MAIN.tmp"
+      exit 1
+    fi
+  fi
   rm -rf "$FTTR_FEED_TMP"
 fi
 
@@ -682,8 +744,9 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
     if [ "$ADD_FTTR_TOOLS" = "true" ] &&
        ! grep -qx "Package: openwrt-fttr" tmp/.packageinfo 2>/dev/null; then
       echo "::error::openwrt-fttr 不在包索引里（luci-app-fttr 的后端，Rust 包）"
-      echo "        多半是缺 rust feed：确认 feeds.conf 里有 packages，且"
-      echo "        ./scripts/feeds install 装到了 lang/rust。"
+      echo "        先看 Rust 布局：新布局需 include/rust-package.mk（PonWrt 源码树自带），"
+      echo "        且 fttr/Makefile 的 include 应指向 \$(INCLUDE_DIR)/rust-package.mk；"
+      echo "        老布局才看 feeds/packages/lang/rust/rust-package.mk。"
       echo "        不需要 FTTR 就把 diy-part1.sh 的 ADD_FTTR 改成 false。"
       exit 1
     fi
