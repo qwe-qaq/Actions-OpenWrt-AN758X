@@ -57,7 +57,8 @@ ADD_XXEASYMESH=false   # XxEasyMesh：已关闭，全系改用 ZMesh（见下方
                             #   ⚠ 12 份 configs/*.config 已统一 =y；XxEasyMesh 已关为 is not set
 : "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
 : "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
-: "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流 FTTR_TOP.sbit ★仅 HM2004-DU
+: "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流包 ★仅 HM2004-DU
+                            #   上游公开 feed 已移除该包，下面按目录探测自动降级；私有镜像若仍带则照常拷
 : "${ADD_FSL:=true}"        # fiberhome-fsl：AN4475 下行 PON 的 FSL 内核驱动（kmod-fiberhome-fsl）★仅 AN4475-G2
 : "${ADD_FTTR_TOOLS:=true}" # openwrt-fttr：fttrd 控制器 + fttrctl（Rust 包）★两平台共用
 : "${ADD_FTTR_LUCI:=true}"  # luci-app-fttr：界面包（公开 CI 生成的 package 分支）★两平台共用
@@ -178,8 +179,10 @@ fi
 # =========================================================
 # FTTR 后端 —— 按 PROFILE 二选一，源 LazuliKao/openwrt-fttr（公开仓库）
 #
-#   h3c_hm2004-du       : h3c-fmcs + h3c-fmcs-firmware + openwrt-fttr
+#   h3c_hm2004-du       : h3c-fmcs + openwrt-fttr（+ 可选 h3c-fmcs-firmware，按目录探测）
 #   fiberhome_an4475-g2 : fiberhome-fsl + openwrt-fttr
+# ⚠ 上游不再分发 FPGA 比特流：fttrd 的 fpga_firmware_source=auto 优先从 factory
+#   分区提取，取不到才回落 /lib/firmware/FTTR_TOP.sbit（由用户自行合法获取）。
 #
 # ⚠ 必须用裸 URL：凭证由 workflow 的 GIT_ASKPASS 注入，拼 token 会被 clone 打进日志。
 # ⚠ 该仓库是 feed 形态（根目录下每个子目录就是一个包）。用户态 Rust 包目录为
@@ -236,7 +239,16 @@ if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FT
   if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
     [ "$ADD_FMCS" = "true" ]       && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs"
     [ "$ADD_FTTR_TOOLS" = "true" ] && FTTR_FEED_PKGS="$FTTR_FEED_PKGS $FTTR_TOOLS_SRC"
-    [ "$ADD_FMCS_FW" = "true" ]    && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs-firmware"
+    # h3c-fmcs-firmware 已从上游公开 feed 移除（README 明确「本仓库不提供该固件」）。
+    # 目录在（私有镜像仍带）就拷；不在就降级，别让「上游改结构」误判成硬错误。
+    if [ "$ADD_FMCS_FW" = "true" ]; then
+      if [ -d "$FTTR_FEED_TMP/h3c-fmcs-firmware" ]; then
+        FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs-firmware"
+      else
+        echo "::warning::上游未提供 h3c-fmcs-firmware，跳过该包；FPGA 比特流由 fttrd 运行时从 factory 分区或 /lib/firmware/FTTR_TOP.sbit 获取"
+        ADD_FMCS_FW=false   # 同步收口下面的 REQUIRED 硬校验
+      fi
+    fi
   else
     # AN4475：下行 PON 由 SoC 内置 + fiberhome-fsl 驱动承担，不需要 H3C FPGA 比特流。
     [ "$ADD_FSL" = "true" ]        && FTTR_FEED_PKGS="$FTTR_FEED_PKGS fiberhome-fsl"
@@ -655,7 +667,7 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
         if [ "$ADD_FMCS" = "true" ]; then
           REQUIRED="$REQUIRED kmod-h3c-fmcs"
         fi
-        if [ "$ADD_FMCS_FW" = "true" ]; then
+        if [ "$ADD_FMCS_FW" = "true" ] && [ -d "$PKG_DIR/h3c-fmcs-firmware" ]; then
           REQUIRED="$REQUIRED h3c-fmcs-firmware"
         fi
         ;;
