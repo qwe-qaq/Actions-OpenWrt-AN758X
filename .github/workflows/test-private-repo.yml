@@ -307,7 +307,9 @@ jobs:
             echo "  ❌ 未找到 openwrt-fttr 源目录（试过 fttr / fttr-tools / h3c-fttr-tools / openwrt-fttr）"
             FAIL=1
           fi
-          for p in h3c-fmcs h3c-fmcs-firmware ${FTTR_TOOLS_DIR:+$FTTR_TOOLS_DIR}; do
+          # h3c-fmcs-firmware 已从上游公开 feed 移除（不分发 FPGA 比特流），
+          # 私有镜像若仍带则照常校验，不带只给提示，不再算结构缺失。
+          for p in h3c-fmcs ${FTTR_TOOLS_DIR:+$FTTR_TOOLS_DIR}; do
             if [ -f "$DEST/$p/Makefile" ]; then
               # ⚠ grep 无匹配会退出 1，pipefail+set -e 会因此杀掉整个步骤，
               #   必须 || true 兜底（h3c-fmcs 是 KernelPackage，本来就没有
@@ -325,16 +327,27 @@ jobs:
             fi
           done
 
-          # h3c-fmcs-firmware 里应是 2MB 左右的实文件（不是 Git LFS 指针）
-          SBIT=$(find "$DEST/h3c-fmcs-firmware" -name '*.sbit' 2>/dev/null | head -1)
-          if [ -n "$SBIT" ]; then
-            SZ=$(du -h "$SBIT" | cut -f1)
-            echo "  ℹ FPGA 比特流: ${SBIT#$DEST/} ($SZ)"
-            if head -c 200 "$SBIT" | grep -q 'git-lfs'; then
-              echo "  ⚠ 看起来是 Git LFS 指针而不是实文件，runner 上需要先装 git-lfs"
+          # 仅当私有镜像仍带 h3c-fmcs-firmware 时检查比特流（2MB 左右实文件，
+          # 不是 Git LFS 指针）；上游公开 feed 已移除该包，缺目录属正常。
+          if [ -d "$DEST/h3c-fmcs-firmware" ]; then
+            if [ -f "$DEST/h3c-fmcs-firmware/Makefile" ]; then
+              echo "  ✅ h3c-fmcs-firmware（可选，私有镜像仍提供）"
+            else
+              echo "  ❌ 缺少 $DEST/h3c-fmcs-firmware/Makefile"
+              FAIL=1
+            fi
+            SBIT=$(find "$DEST/h3c-fmcs-firmware" -name '*.sbit' 2>/dev/null | head -1)
+            if [ -n "$SBIT" ]; then
+              SZ=$(du -h "$SBIT" | cut -f1)
+              echo "  ℹ FPGA 比特流: ${SBIT#$DEST/} ($SZ)"
+              if head -c 200 "$SBIT" | grep -q 'git-lfs'; then
+                echo "  ⚠ 看起来是 Git LFS 指针而不是实文件，runner 上需要先装 git-lfs"
+              fi
+            else
+              echo "  ⚠ 未找到 .sbit 文件（结构可能变了，留意一下）"
             fi
           else
-            echo "  ⚠ 未找到 .sbit 文件（结构可能变了，留意一下）"
+            echo "  ℹ 无 h3c-fmcs-firmware —— 上游已不再分发，FPGA 比特流由 fttrd 运行时获取"
           fi
 
           if [ "$FAIL" -ne 0 ]; then
