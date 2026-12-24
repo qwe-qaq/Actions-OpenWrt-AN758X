@@ -27,6 +27,11 @@ warn() { echo "::warning::$1"; echo "跳过: $1" >> "$REPORT"; }
 # 认为 rust 已就绪、0.03 秒跳过 —— 于是拿着一个没有目标 std 的旧 rustc 去编
 # Rust 包，报 error[E0463]: can't find crate for `std`（run #292 就是这么挂的）。
 clear_rust_stamps() {
+  # 新布局下 tools/rust 用 staging_dir/host/stamp/.rust_files / .rust_dirs 记录
+  # 预编译组件安装清单，bail 时把它们删掉会让 world 重做 Host/Install、
+  # 触发组件下载；这里清戳是旧布局「让 rust-prebuilt.mk 的 Host/Install 重跑」
+  # 的逻辑，新布局不适用。
+  [ "${RUST_NEW_LAYOUT:-0}" = "1" ] && return 0
   for d in "$PWD"/staging_dir/host/stamp "$PWD"/staging_dir/hostpkg/stamp; do
     [ -d "$d" ] && rm -f "$d"/.rust_* 2>/dev/null
   done
@@ -39,7 +44,18 @@ save_report() {
   mkdir -p "$d" 2>/dev/null && cp -f "$REPORT" "$d/rust-toolchain.txt" 2>/dev/null
   return 0
 }
-bail() { warn "$1"; clear_rust_stamps; save_report; exit 0; }
+# ⚠ bail 是软失败（exit 0），workflow 那个步骤带 continue-on-error: true：
+#   中途退出不会让 job 变红，但 4.5 段（补 cargo/rustc 软链接）就跑不到了，
+#   make 展开 $(CARGO) 时得到不存在的命令 → Error 127（run #458）。
+#   所以新布局在 bail 前也独立补一次入口，哪怕 std 装不上，至少不让编译
+#   卡在 "command not found" 这种含糊错误上。
+bail() {
+  warn "$1"
+  clear_rust_stamps
+  [ "${RUST_NEW_LAYOUT:-0}" = "1" ] && bash "$SCRIPT_DIR/ensure-rust-links.sh" "$PWD" || true
+  save_report
+  exit 0
+}
 
 : > "$REPORT"
 log "===== Rust 预编译工具链 ====="
@@ -386,6 +402,10 @@ fi
 "$RUST_ROOT/bin/rustc" --version | tee -a "$REPORT"
 log "✅ 使用 runner 的 Rust（$RUST_TOOLCHAIN），跳过源码自举（省 30~60 分钟）"
 [ "$RUST_NEW_LAYOUT" != "1" ] && sha256sum "$RUST_MAKEFILE" >> "$REPORT"
+
+# 新布局：再独立复核一次 $(CARGO) 两种可能路径（幂等 + 写进报告），
+# 编译前 workflow 也会再调一次，双保险。
+[ "$RUST_NEW_LAYOUT" = "1" ] && bash "$SCRIPT_DIR/ensure-rust-links.sh" "$PWD" >> "$REPORT" 2>&1 || true
 
 save_report
 exit 0
