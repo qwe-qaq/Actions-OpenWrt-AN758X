@@ -85,7 +85,28 @@ if [ -n "$BAD" ]; then
   echo "::error::以下 Rust 入口仍不可执行:$BAD"
   exit 1
 fi
-echo "✅ Rust 入口复核通过：\$(CARGO) 两种可能路径均已覆盖"
+# ---------------------------------------------------------------
+# 4. 顺带硬检查旧 include 残留（run 51486798734 的教训）
+#    diy-part1.sh 末尾的全树改写若没跑到（比如被包进只在两个 FTTR 机型
+#    执行的条件块），make 解析阶段会在 12 分钟后才报
+#      No rule to make target '.../feeds/packages/lang/rust/rust-package.mk'
+#    这里 2 秒拦下来，Annotations 直接给出是哪些文件没改。
+# ---------------------------------------------------------------
+OLD_RUST_MK='$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk'
+INC_SCAN=""
+for d in "$PWD/package/custom" "$PWD/feeds"; do [ -d "$d" ] && INC_SCAN="$INC_SCAN $d"; done
+if [ -n "$INC_SCAN" ]; then
+  STALE=$(find -L $INC_SCAN -type f \( -name Makefile -o -name '*.mk' \) \
+            -exec grep -lF "$OLD_RUST_MK" {} + 2>/dev/null | sort -u || true)
+  if [ -n "$STALE" ]; then
+    echo "::error::以下 Makefile 仍 include 旧 rust 路径（make 会报 No rule to make target）:"
+    printf '%s\n' "$STALE" | sed "s|^$PWD/|  |"
+    echo "       diy-part1.sh 末尾的『Rust include 全树改写』应对所有 PROFILE 生效，检查它是否被条件块包住"
+    exit 1
+  fi
+fi
+
+echo "✅ Rust 入口复核通过：\$(CARGO) 两种可能路径均已覆盖，旧 include 无残留"
 
 # 顺带把结论写进报告，随 build-logs artifact 上传
 if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/build-logs" ]; then
