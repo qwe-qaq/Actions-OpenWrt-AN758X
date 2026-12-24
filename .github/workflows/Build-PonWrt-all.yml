@@ -1282,6 +1282,20 @@ jobs:
         if: env.BUILD_SCOPE != 'toolchain-only'
         run: |
           cd "$BUILD_ROOT/openwrt"
+
+          # 编译前硬复核（新 Rust 布局）：include/rust-values.mk 的 CARGO 可能指向
+          # staging_dir/host/bin 或 staging_dir/target-*/host/bin；缓存命中时
+          # tools/install 被跳过、prepare-rust.sh 又可能软失败，任一入口不可执行
+          # 都会让 airoha-ponctl 在 35 分钟后以 Error 127 收场。这里 2 秒补齐/报错。
+          S="$GITHUB_WORKSPACE/scripts/ensure-rust-links.sh"
+          if [ -f include/rust-package.mk ] && [ -f "$S" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/build-logs"
+            dos2unix "$S" 2>/dev/null || true
+            bash "$S" "$BUILD_ROOT/openwrt" || {
+              echo "::error::Rust 入口复核未通过，提前终止（避免编到 airoha-ponctl 才报 Error 127）"
+              exit 1
+            }
+          fi
           # 可用内存(MiB) / 2GiB 每 job，下限 1、上限 nproc
           JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)+1} END{print m<p?m:p}' /proc/meminfo)
           JOBS=$(( JOBS < 1 ? 1 : JOBS ))
